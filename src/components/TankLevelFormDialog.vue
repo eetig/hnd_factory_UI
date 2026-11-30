@@ -114,13 +114,14 @@ const {
 
 const popupStyle = computed(() => {
   /*
-   * height 必须是 86vh（不能只写 max-height）：弹层里中间那块 scroll-view 是 `flex: 1 1 0`，
-   * 它的 flex-basis 是 0，只有父级高度“确定”时才分得到空间；父级只有 max-height 时高度仍是
-   * auto，内容区会被算成 0 —— 2026-11-18 使用方截图里“只剩标题和底部按钮”就是这个。
-   * 键盘弹起那条分支已经用 top + bottom 钉出确定高度，所以它把 height 覆写成 auto。
+   * height 必须是 86vh（不能只写 max-height）：弹层里中间那块 scroll-view 内部是
+   * `height: 100%`，只有父级高度"确定"时才解析得出来；父级只有 max-height 时高度仍是
+   * auto，内层就退化成内容高度、clientHeight == scrollHeight —— 表现是内容区被算成 0
+   * （2026-11-18「只剩标题和底部按钮」）或者滚不动（2026-11-30「录第二条时卡住」），
+   * 都是同一个原因。所以这里钉死 86vh，键盘弹起那条分支也必须有确定高度。
    */
   const base =
-    'max-height: 86vh; display: flex; flex-direction: column; background-color: var(--ui-sheet-fill); overscroll-behavior: contain;'
+    'height: 86vh; max-height: 86vh; display: flex; flex-direction: column; background-color: var(--ui-sheet-fill); overscroll-behavior: contain;'
   const kb = liftHeight.value
   if (!kb) return base
 
@@ -133,14 +134,19 @@ const popupStyle = computed(() => {
    *
    * 现在改成上下都钉：底边贴键盘上沿，顶边贴安全区下方。中间高度由两者相减得出，
    * 不再自己算 —— 算什么高度都会在某种机型上算错，而钉两条边在各平台都对。
-   * 中间是 scroll-view + flex，空间变小就滚动，不会溢出。
    */
   /*
    * top 写两遍是有意的：老 Android WebView（< 69）不认 env()，整条声明会被丢弃，
    * 于是退回到前一条 56px（状态栏常见高度）。认识 env() 的机型走第二条，精确避让刘海。
    * CSS 的"无效声明整条忽略"在这里正好当成 fallback 用。
    */
-  return `${base} bottom: ${kb}px; top: 56px; top: calc(env(safe-area-inset-top, 0px) + 12px); height: auto; max-height: none; padding-bottom: 0;`
+  /*
+   * height 也写两遍、并且必须写（2026-11-30）：
+   * 光靠 top + bottom 钉出来的高度对盒子是对的，但对子级来说 height 仍是 auto，
+   * scroll-view 的 100% 照样解析不出来 —— 也就是键盘开着时一样滚不动。
+   * 这里把"两条边相减"的结果显式写出来，得到的才是确定高度；数值与 top 的两条 fallback 对齐。
+   */
+  return `${base} bottom: ${kb}px; top: 56px; top: calc(env(safe-area-inset-top, 0px) + 12px); height: calc(100vh - ${kb}px - 56px); height: calc(100vh - ${kb}px - env(safe-area-inset-top, 0px) - 12px); max-height: none; padding-bottom: 0;`
 })
 
 // ===== 输入即查的候选（2026-10-20 改版：取消「选择」按钮）=====
@@ -1131,9 +1137,16 @@ async function handleDelete() {
 .tlf {
   display: flex;
   /*
-    高度随内容：内容短时弹层就贴着内容收起来，图据下面不会留一大块空白；
-    内容长时由 max-height 封顶，内容区自己滚（使用方 2026-11-18 第三次反馈）
+    height: 100% 必须留着（2026-11-30 修复）：
+    原来的注释写着「内容长时由 max-height 封顶，内容区自己滚」，但中间那块是 uni 的
+    scroll-view —— 它内部三层 div 都是 height: 100%。父级（这里）高度是 auto 时，
+    100% 解析不出来、退化成内容高度，于是内层 clientHeight == scrollHeight：手势滚不动，
+    超出的部分还被上面的 overflow: hidden 裁掉。保存一条后会多出「本次已录入 1 条」那条
+    提示（约 112px），内容正好被顶过 86vh，用户看到的就是"录第二条时卡住、但还能打字"。
+    给确定高度（100%，由弹层根节点的 86vh 解析而来）后滚动立刻恢复。
+    代价：内容短时弹层不再贴着内容收，仍是满 86vh（与设备/物料/采购三个表单弹层一致）。
   */
+  height: 100%;
   max-height: 86vh;
   flex-direction: column;
   /* 弹层自己裁边：内容再长也不许把底部按钮顶出可视区（2026-11-18） */
