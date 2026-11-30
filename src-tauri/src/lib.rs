@@ -78,8 +78,143 @@ fn focus_main(app: &tauri::AppHandle) {
     }
 }
 
+/*
+ * 单实例（2026-11-30，变更-289）。
+ *
+ * 用户反馈「托盘里怎么有 2 个 H」：点 ✕ 默认收进托盘、不退出（见
+ * src/desktop/closeBehavior.js），再双击一次桌面图标就又起一个进程、
+ * 再注册一个托盘图标；托盘右键「退出」只退当前那一个。
+ *
+ * 做法：进程最前面抢一个 Windows 命名互斥（Local\ 只作用于当前登录会话）。
+ * 抢不到说明已经有一个在跑 —— 把它已有的主窗口叫到前台，然后自己立刻退出，
+ * 不初始化 WebView、不建第二个托盘。
+ *
+ * 为什么不用 tauri-plugin-single-instance：本机拉 crates.io 经常卡死；
+ * windows-sys 本来就是 tauri 的传递依赖，直接用系统 API，零新增下载。
+ */
+#[cfg(target_os = "windows")]
+mod single_instance {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetForegroundWindow, IsIconic, MessageBoxW, SetForegroundWindow, SetWindowPos,
+        ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
+    };
+
+    /// 必须和 tauri.conf.json → app.windows[0].title 一致（前端不改窗口标题）。
+    const WINDOW_TITLE: &str = "HND生产助手";
+    /// Local\ 前缀 = 只在当前登录会话内唯一（远程桌面另开会话互不影响）。
+    const MUTEX_NAME: &str = "Local\\hnd-factory-desktop-single-instance";
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// true = 已经有实例在跑，本进程应当退出。
+    pub fn already_running() -> bool {
+        let name = wide(MUTEX_NAME);
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            if handle.is_null() {
+                // 互斥都建不出来时宁可放行：不能让用户「点不开程序」。
+                return false;
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                true
+            } else {
+                // 互斥靠句柄存活，句柄一关锁就没了 —— 所以这里故意不 CloseHandle。
+                // （raw 句柄不是 Rust 所有权对象，不存在泄漏问题，进程退出系统自动回收。）
+                let _ = handle;
+                false
+            }
+        }
+    }
+
+    /// 把已经开着的窗口叫回前台（可能被 hide() 收进托盘，也可能被最小化）。
+    ///
+    /// SetForegroundWindow 经常被 Windows 的前台锁拒绝（新进程没有前台权限时），
+    /// 所以失败后补一手「置顶 → 取消置顶」：这两步不受前台锁限制，用户一定能看见窗口。
+    pub fn focus_existing() -> bool {
+        let title = wide(WINDOW_TITLE);
+        unsafe {
+            let hwnd: HWND = FindWindowW(std::ptr::null(), title.as_ptr());
+            if hwnd.is_null() {
+                return false;
+            }
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            SetForegroundWindow(hwnd);
+            if GetForegroundWindow() != hwnd {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                SetForegroundWindow(hwnd);
+            }
+            true
+        }
+    }
+
+    /// 极端兜底：窗口一时找不到也要给一句人话，不能「点了没反应」。
+    pub fn tell_user_already_running() {
+        let text = wide(
+            "HND 生产助手已经在运行了。\n\n右下角托盘里的 H 图标，左键点一下就能把窗口叫回来。",
+        );
+        let caption = wide("已经在运行");
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                caption.as_ptr(),
+                MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+            );
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    /*
+     * 单实例：第二个进程在这里就掉头，不要走到 Builder ——
+     * 一旦 build 起来就又会开一个窗口、再注册一个托盘图标。
+     */
+    #[cfg(target_os = "windows")]
+    {
+        if single_instance::already_running() {
+            // 第一个实例刚被拉起时窗口还没建好，最多等 3 秒。
+            let mut focused = false;
+            for _ in 0..30 {
+                if single_instance::focus_existing() {
+                    focused = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if !focused {
+                single_instance::tell_user_already_running();
+            }
+            std::process::exit(0);
+        }
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_process::init())
         /*
