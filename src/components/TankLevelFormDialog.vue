@@ -54,6 +54,7 @@ const {
   fetchTankLevelRecords,
   fetchTankLevelSuggestions,
   tankLevelSuggestions,
+  tankLevelTableData,
   fetchLastLocationByTank,
 } = useTankLevelData()
 const { uploadImagesForRecord, openImageDialog } = useTankLevelImages()
@@ -319,6 +320,8 @@ const ocrPanelOpen = ref(false)
 const ocrBusy = ref(false)
 const ocrRawText = ref('')
 const ocrCandidates = ref([]) // [{ name, score }]
+/** 认过一次（成功或失败）才谈得上"没认出来"，否则一打开就报失败会很吵 */
+const ocrTried = ref(false)
 
 /** 名册：历史录过的容器名 + 设备台账里搜出来的（都去重） */
 const tankNameRegistry = computed(() => {
@@ -331,6 +334,30 @@ const tankNameRegistry = computed(() => {
   }
   return [...set]
 })
+
+/**
+ * 「最近录过」的设备名（2026-12-01 使用方：认不出时别让人重新打字）。
+ *
+ * <p>顺序取两路：当前页记录（接口按录入时间倒序回来，最近的在最前）→ 库里出现过的全部容器名。
+ * 两路都只在"辅助输入"里用，取不到就空着，不报错。
+ */
+const recentTankNameOptions = computed(() => {
+  const out = []
+  const seen = new Set()
+  const push = (value) => {
+    const name = String(value ?? '').trim()
+    const key = normalizeName(name)
+    if (!key || seen.has(key)) return
+    seen.add(key)
+    out.push(name)
+  }
+  for (const record of tankLevelTableData.value || []) push(record?.tankName)
+  for (const name of tankLevelSuggestions.value?.tankNames || []) push(name)
+  return out
+})
+
+/** 认不出时给的兜底候选：最近用过的 6 个，点一下就填 */
+const ocrFallbackNames = computed(() => recentTankNameOptions.value.slice(0, 6))
 
 /** 归一化：去所有空白、全角空格、统一大写 —— OCR 常在名字中间插空格 */
 function normalizeName(value) {
@@ -363,8 +390,16 @@ function similarity(a, b) {
   if (x === y) return 1
   const maxLen = Math.max(x.length, y.length)
   const base = 1 - distance(x, y) / maxLen
-  // 一边包含另一边（"171精蒸再沸器A" vs "精蒸再沸器A"）：给个下限，别被长度差压死
-  if (x.includes(y) || y.includes(x)) return Math.max(base, 0.82)
+  /*
+   * 一边包含另一边（"171精蒸再沸器A" vs "精蒸再沸器A"）：给个下限，别被长度差压死。
+   * 但下限不能是固定值（2026-12-01）：OCR 常只读到 3 个字（"二甲氨"、"平瓦"），
+   * 固定 0.82 会让一堆罐名并列第一。改成按"覆盖了多少"算 —— 短的那方占得越满，分越高。
+   * 两字及以下的碎片不参与包含命中（能命中半页罐名，等于噪声）。
+   */
+  if (x.includes(y) || y.includes(x)) {
+    const shorter = Math.min(x.length, y.length)
+    if (shorter >= 3) return Math.max(base, 0.6 + (0.4 * shorter) / maxLen)
+  }
   return base
 }
 
@@ -401,6 +436,7 @@ function collectOcrTexts(data) {
 async function recognizeTankName(filePath, fileName) {
   if (!filePath || ocrBusy.value) return
   ocrBusy.value = true
+  ocrTried.value = false
   ocrCandidates.value = []
   ocrRawText.value = ''
 
@@ -440,11 +476,19 @@ async function recognizeTankName(filePath, fileName) {
     for (const text of texts) {
       for (const name of registry) {
         const score = similarity(text, name)
-        if (score >= 0.45) scored.push({ name, score })
+        if (score >= 0.5) scored.push({ name, score })
       }
-      // 原文本身也当候选：名册里没有的新罐（手打名）也能直接用
-      scored.push({ name: text, score: 0.5 })
     }
+    /*
+     * 2026-12-01 使用方截图：候选里全是「领料单 / 生产一部 / 张三 / M-001 / 钢板Q235」——
+     * 那是**单据识别模板自带的示例字段**，不是罐体上的字。老代码把 OCR 原文无条件也塞进
+     * 候选（`scored.push({ name: text, score: 0.5 })`），这些垃圾就以 50% 的分数排在最前面，
+     * 真正对的「R54006 / 华耐德」反而被挤到看不见的位置。
+     *
+     * 所以候选**只从名册里出**：名册是他自己录过的容器名 + 设备台账，都是库里真实存在的写法，
+     * 认错一个字也能对上（similarity 容错）。完全认不出（新罐）就走下面的兜底列表让人点选，
+     * 不再拿 OCR 原文冒充候选 —— 宁可少给，不给错。
+     */
 
     const seen = new Map()
     for (const item of scored) {
@@ -452,14 +496,11 @@ async function recognizeTankName(filePath, fileName) {
       if (!seen.has(key) || seen.get(key).score < item.score) seen.set(key, item)
     }
     ocrCandidates.value = [...seen.values()].sort((a, b) => b.score - a.score).slice(0, 5)
-
-    if (!ocrCandidates.value.length) {
-      toast.warning('没认出容器名称，换个角度重拍，或直接手填')
-    }
   } catch (error) {
     toast.error(friendlyOcrError(error))
   } finally {
     ocrBusy.value = false
+    ocrTried.value = true
   }
 }
 
@@ -498,31 +539,11 @@ function friendlyOcrError(error) {
   return text || '识别失败，请稍后重试'
 }
 
-/** 用「已经上传过的」图据识别：先下载成本地临时文件（uploadFile 只收本地路径） */
-async function recognizeTankFromUploaded(image) {
-  if (!image?.url || ocrBusy.value) return
-  ocrBusy.value = true
-  try {
-    const path = await new Promise((resolve, reject) => {
-      uni.downloadFile({
-        url: image.url,
-        success: (res) => (res.statusCode === 200 ? resolve(res.tempFilePath) : reject(new Error(`下载失败 ${res.statusCode}`))),
-        fail: (err) => reject(new Error(err?.errMsg || '下载失败')),
-      })
-    })
-    ocrBusy.value = false
-    await recognizeTankName(path, image.imageId ? `tank-${image.imageId}.jpg` : 'tank.jpg')
-  } catch (error) {
-    ocrBusy.value = false
-    toast.error(error?.message || '识别失败')
-  }
-}
-
 /** 识别面板里直接拍照/选图：拍到的图**同时进图据**（本来就是这张罐体照） */
 function pickPhotoForOcr(source) {
-  const count = source === 'camera' ? 1 : 9
+  // 只认"名称牌"这一张，所以一次只要一张；多选反而要人再挑，没必要
   const options = {
-    count,
+    count: 1,
     sizeType: ['compressed'],
     sourceType: [source],
     success: (res) => {
@@ -650,6 +671,7 @@ function syncDraft() {
   ocrCandidates.value = []
   ocrRawText.value = ''
   ocrBusy.value = false
+  ocrTried.value = false
   locationAutoFilled.value = false
   lastLocationHint.value = ''
   locationLookupSeq += 1 // 让在途的属地查询作废
@@ -761,6 +783,14 @@ async function handleSave() {
       clearPendingPhotos()
       draft.value.levelValue = ''
       draft.value.theoreticalWeight = ''
+      /*
+       * 识别面板也要收起来（2026-12-01）：保存后容器名保留着，面板里那些候选已经过期了，
+       * 留着它挡在名称/液位之间，第二次录入时还得先划过去把它按掉。
+       */
+      ocrPanelOpen.value = false
+      ocrCandidates.value = []
+      ocrRawText.value = ''
+      ocrTried.value = false
     }
 
     if (!photosToUpload.length) {
@@ -937,57 +967,42 @@ async function handleDelete() {
               />
             </view>
 
-            <!-- 图片识别容器名称：复用 myocr 的单据识别接口，抠出文本再跟名册模糊匹配。
-                 使用方 2026-10-21：要能**指定图据里的某一张**（不一定第一张拍到罐名）。 -->
+            <!--
+              认容器名（2026-12-01 重做）。
+
+              使用方平时的顺序是：先拍液位照、再拍设备名称照 → 填液位 → 认名字。
+              所以这里**只认设备名称照**，不再让人在缩略图里猜该点哪一张
+              （老界面写着「点下面任意一张，用它识别」，可列表里同时有液位表照片）。
+
+              候选只从「他录过的容器名」里出（原因见 recognizeTankName 里的注释），
+              认不出就给最近用过的几个点一下填入，不再把单据模板的示例字段当候选。
+            -->
             <view class="tlf__ocr">
               <view class="tlf__ocr-head">
-                <text class="tlf__ocr-label">认不出罐名？拍照自动认</text>
+                <text class="tlf__ocr-label">拍罐体上的名称牌，自动认名字</text>
                 <text class="tlf__ocr-toggle" @click="ocrPanelOpen = !ocrPanelOpen">
                   {{ ocrPanelOpen ? '收起' : '识别' }}
                 </text>
               </view>
 
               <view v-if="ocrPanelOpen" class="tlf__ocr-body">
-                <block v-if="pendingPhotos.length || (record && record.images && record.images.length)">
-                  <text class="tlf__ocr-hint">点下面任意一张，用它识别：</text>
-                  <scroll-view class="tlf__ocr-thumbs" scroll-x>
-                    <view
-                      v-for="(path, index) in pendingPhotos"
-                      :key="'ocr-p' + index"
-                      class="tlf__ocr-thumb"
-                      @click="recognizeTankName(path, 'tank-' + index + '.jpg')"
-                    >
-                      <image :src="path" class="tlf__ocr-thumb-img" mode="aspectFill" />
-                    </view>
-                    <view
-                      v-for="image in (record && record.images) || []"
-                      :key="'ocr-r' + image.imageId"
-                      class="tlf__ocr-thumb"
-                      @click="recognizeTankFromUploaded(image)"
-                    >
-                      <image
-                        :src="image.thumbnailUrl || image.url"
-                        class="tlf__ocr-thumb-img"
-                        mode="aspectFill"
-                      />
-                    </view>
-                  </scroll-view>
-                </block>
-                <text v-else class="tlf__ocr-hint">还没有图据，先拍一张罐体照：</text>
+                <text class="tlf__ocr-hint">对着罐体上的名称牌拍一张（别拍液位表）：</text>
 
                 <view class="tlf__ocr-actions">
-                  <view class="tlf__photo-btn" @click="pickPhotoForOcr('camera')">
-                    <text class="tlf__photo-text">拍照识别</text>
+                  <view class="tlf__photo-btn tlf__photo-btn--primary" @click="pickPhotoForOcr('camera')">
+                    <wd-icon name="camera" size="14px" />
+                    <text class="tlf__photo-text">拍名称牌</text>
                   </view>
                   <view class="tlf__photo-btn" @click="pickPhotoForOcr('album')">
-                    <text class="tlf__photo-text">从相册</text>
+                    <wd-icon name="picture" size="14px" />
+                    <text class="tlf__photo-text">相册里的名称牌</text>
                   </view>
                 </view>
 
-                <text v-if="ocrBusy" class="tlf__ocr-busy">识别中…（分块识别，约 2~4 秒）</text>
+                <text v-if="ocrBusy" class="tlf__ocr-busy">识别中…（约 2~4 秒）</text>
 
                 <block v-if="ocrCandidates.length">
-                  <text class="tlf__ocr-hint">认出这些，点一个填入（原文：{{ ocrRawText }}）</text>
+                  <text class="tlf__ocr-hint">是这个罐吗？点一下填入：</text>
                   <view
                     v-for="item in ocrCandidates"
                     :key="item.name"
@@ -995,8 +1010,25 @@ async function handleDelete() {
                     @click="applyOcrCandidate(item.name)"
                   >
                     <text class="tlf__ocr-candidate-name">{{ item.name }}</text>
-                    <text class="tlf__ocr-candidate-score">{{ Math.round(item.score * 100) }}%</text>
+                    <text class="tlf__ocr-candidate-arrow">›</text>
                   </view>
+                  <text class="tlf__ocr-hint">都不对？直接在「容器名称」里手打。</text>
+                </block>
+
+                <block v-else-if="ocrTried && !ocrBusy">
+                  <text class="tlf__ocr-hint">这张没认出名字。下面是最近录过的，点一下填入：</text>
+                  <view
+                    v-for="name in ocrFallbackNames"
+                    :key="'recent-' + name"
+                    class="tlf__ocr-candidate"
+                    @click="applyOcrCandidate(name)"
+                  >
+                    <text class="tlf__ocr-candidate-name">{{ name }}</text>
+                    <text class="tlf__ocr-candidate-arrow">›</text>
+                  </view>
+                  <text v-if="!ocrFallbackNames.length" class="tlf__ocr-hint">
+                    还没有录过的容器名，直接在「容器名称」里手打即可。
+                  </text>
                 </block>
               </view>
             </view>
@@ -1061,7 +1093,7 @@ async function handleDelete() {
           <view v-if="isNew" class="tlf__media">
             <view class="tlf__media-head">
               <text class="tlf__label">图据</text>
-              <text class="tlf__media-hint">随记录一起保存</text>
+              <text class="tlf__media-hint">液位照、现场照，随记录一起保存</text>
             </view>
 
             <view v-if="pendingPhotos.length" class="tlf__thumbs">
@@ -1206,24 +1238,6 @@ async function handleDelete() {
     line-height: 1.4;
   }
 
-  &__ocr-thumbs {
-    display: flex;
-    margin-bottom: 12rpx;
-    white-space: nowrap;
-  }
-
-  &__ocr-thumb {
-    display: inline-block;
-    margin-right: 12rpx;
-    border-radius: 12rpx;
-    overflow: hidden;
-  }
-
-  &__ocr-thumb-img {
-    width: 120rpx;
-    height: 120rpx;
-  }
-
   &__ocr-actions {
     display: flex;
     gap: 16rpx;
@@ -1236,24 +1250,30 @@ async function handleDelete() {
     font-size: 22rpx;
   }
 
+  /* 候选一行一个，行高按"能稳稳点中"给（88rpx ≈ 46pt），不再是细条 */
   &__ocr-candidate {
     display: flex;
+    min-height: 88rpx;
     align-items: center;
     justify-content: space-between;
-    margin-top: 8rpx;
-    padding: 14rpx 18rpx;
+    margin-top: 10rpx;
+    padding: 0 22rpx;
     border-radius: $ui-radius-md;
     background-color: $ui-surface;
+
+    &:active {
+      background-color: $ui-raise-3;
+    }
   }
 
   &__ocr-candidate-name {
     color: $ui-text;
-    font-size: 26rpx;
+    font-size: 28rpx;
   }
 
-  &__ocr-candidate-score {
+  &__ocr-candidate-arrow {
     color: $ui-text-3;
-    font-size: 22rpx;
+    font-size: 28rpx;
   }
 
   /* 属地自动填充的说明：一行小字，贴在属地输入框下面 */
@@ -1481,10 +1501,10 @@ async function handleDelete() {
 
   &__photo-btn {
     display: flex;
-    height: 60rpx;
+    height: 76rpx;
     align-items: center;
     gap: 6rpx;
-    padding: 0 24rpx;
+    padding: 0 26rpx;
     border-radius: $ui-radius-pill;
     background-color: $ui-raise-2;
     color: $ui-text-2;
@@ -1493,6 +1513,17 @@ async function handleDelete() {
     &:active {
       background-color: $ui-raise-3;
       color: $ui-text;
+    }
+  }
+
+  // 主要动作（识别面板里的「拍名称牌」）：实心品牌色，一眼看出先点它
+  &__photo-btn--primary {
+    background-color: $ui-accent;
+    color: $ui-on-light;
+
+    &:active {
+      background-color: $ui-accent-strong;
+      color: $ui-on-light;
     }
   }
 
