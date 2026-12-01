@@ -842,6 +842,29 @@ function openTankLevelCreate() {
   openTankLevelForm(null)
 }
 
+/*
+ * 列表页在手机上换成"一行一条"，不再横向拖表格（2026-12-01）：
+ * 394px 屏上原来只看得见 序号/日期/属地/罐名 四列，液位和质量在右边看不见，
+ * 而这两列才是来这张表要看的东西。
+ */
+const tlFilterOpen = ref(false)
+
+/** 卡片上的日期只留 月-日：同一页的记录基本都在本年，年份白占宽度 */
+function shortTankLevelDate(value) {
+  const text = String(value ?? '').trim()
+  return /^\d{4}-\d{2}-\d{2}$/.test(text) ? text.slice(5) : text || '—'
+}
+
+/** 质量统一成好读的写法：上千按吨（12.4 t），不到一千按公斤留着 */
+function tankLevelWeightText(record) {
+  const raw = String(record?.theoreticalWeight ?? '').trim()
+  if (!raw) return ''
+  const num = Number(raw)
+  if (!Number.isFinite(num)) return raw
+  if (num >= 1000) return `${(num / 1000).toFixed(1)} t`
+  return `${raw} kg`
+}
+
 // 图据弹层的开关与请求都在 useTankLevelImages（模块级单例）里，这里直接用它的入口。
 // 弹层里的大图走 uni.previewImage（在 PhotoGrid 里），不用页面上这个全局查看器。
 const { openImageDialog: openTankLevelImages } = useTankLevelImages()
@@ -4347,42 +4370,64 @@ onPullDownRefresh(async () => {
       </div>
 
       <div v-show="activeTab === 'tankLevel'">
-        <section class="panel rounded-xl border border-slate-200 bg-white shadow-sm">
-          <!-- 筛选行：日期区间 + 属地 + 所属 + 关键字。
-               条件全部走**接口查询**（不像物料查询那样前端本地过滤）：记录是按月累积的，
-               全量拉到手机上再筛不划算，电脑端也是这么查的。
-               关键字**实时搜索**（2026-10-21 使用方要求）：停手 350ms 自动查，不用回车、不用按钮；
-               回车/键盘搜索键仍会立即查一次（"我现在就要结果"）。 -->
-          <div class="flex flex-wrap items-center gap-3 border-b border-slate-100 px-6 py-2.5">
-            <DateField
-              v-model="tankLevelStartDate"
-              placeholder="起始日期"
-              @change="reloadTankLevelRecords"
-            />
-            <span class="text-sm text-slate-500">至</span>
-            <DateField
-              v-model="tankLevelEndDate"
-              placeholder="结束日期"
-              @change="reloadTankLevelRecords"
-            />
+        <section class="panel tl-panel">
+          <!-- 一条工具栏：日期区间在左、筛选/新增在右。
+               改造前这四个条件铺成 4 行（394px 屏上实测吃掉约 340px），一进页面就看不见记录；
+               现在默认只占一行，属地/所属/关键字收进「筛选」里，点开才展开。 -->
+          <div class="tl-bar">
+            <view class="tl-range">
+              <DateField
+                v-model="tankLevelStartDate"
+                placeholder="起始"
+                @change="reloadTankLevelRecords"
+              />
+              <text class="tl-range__sep">→</text>
+              <DateField
+                v-model="tankLevelEndDate"
+                placeholder="结束"
+                @change="reloadTankLevelRecords"
+              />
+            </view>
 
-            <FilterHeaderCell
-              label="属地"
-              :selected="tankLevelLocation"
-              hint="属地"
-              :max-width="110"
-              @open="tankLevelLocationDialogVisible = true"
-              @clear="clearTankLevelLocation"
-            />
-            <FilterHeaderCell
-              label="所属"
-              :selected="tankLevelCategory"
-              hint="所属（产品 / 原料）"
-              :max-width="110"
-              @open="tankLevelCategoryDialogVisible = true"
-              @clear="clearTankLevelCategory"
-            />
+            <view
+              class="tl-bar__btn"
+              :class="{ 'is-on': tlFilterOpen || tankLevelHasFilter }"
+              @click="tlFilterOpen = !tlFilterOpen"
+            >
+              <text>筛选</text>
+              <text class="tl-bar__caret">{{ tlFilterOpen ? '▴' : '▾' }}</text>
+            </view>
 
+            <!-- 录入入口：只有 tank_level:edit 权限才出现（后端写接口各自鉴权） -->
+            <view v-if="canEditTankLevel" class="tl-bar__add" @click="openTankLevelCreate">
+              <wd-icon name="add" size="15px" />
+              <text>新增</text>
+            </view>
+          </div>
+
+          <!-- 展开的筛选：条件全部走接口查询（记录按月累积，全量拉到手机上再筛不划算） -->
+          <view v-if="tlFilterOpen" class="tl-filters">
+            <view class="tl-chips">
+              <view
+                class="tl-chip"
+                :class="{ 'is-on': tankLevelLocation }"
+                @click="tankLevelLocationDialogVisible = true"
+              >
+                <text>{{ tankLevelLocation ? `属地：${tankLevelLocation}` : '属地' }}</text>
+                <text class="tl-chip__caret">▾</text>
+              </view>
+              <view
+                class="tl-chip"
+                :class="{ 'is-on': tankLevelCategory }"
+                @click="tankLevelCategoryDialogVisible = true"
+              >
+                <text>{{ tankLevelCategory ? `所属：${tankLevelCategory}` : '所属' }}</text>
+                <text class="tl-chip__caret">▾</text>
+              </view>
+              <view class="tl-chip tl-chip--ghost" @click="resetTankLevelFilters">重置</view>
+            </view>
+
+            <!-- 关键字实时搜索：停手 350ms 自动查，回车立即查一次 -->
             <view class="filter-search">
               <wd-icon name="search" size="14px" />
               <input
@@ -4396,16 +4441,7 @@ onPullDownRefresh(async () => {
                 @confirm="reloadTankLevelRecords"
               />
             </view>
-
-            <view class="filter-chip" @click="resetTankLevelFilters">重置</view>
-
-            <!-- 录入入口：只有 tank_level:edit 权限才出现（后端写接口各自鉴权） -->
-            <view v-if="canEditTankLevel" class="filter-chip is-on" @click="openTankLevelCreate">
-              <wd-icon name="add" size="14px" />
-              新增
-            </view>
-
-          </div>
+          </view>
 
           <div class="relative">
             <LoadingMask v-if="tankLevelLoading" />
@@ -4426,96 +4462,83 @@ onPullDownRefresh(async () => {
                 tankLevelHasFilter
                   ? '换个日期区间或关键字试试，或点「重置」回到默认范围。'
                   : canEditTankLevel
-                    ? '点上方「新增」开始录入。'
+                    ? '点右上「新增」开始录入。'
                     : '数据由管理员维护。'
               "
             />
 
-            <div v-else>
-              <div class="overflow-x-auto">
-                <view class="dt dt--scroll min-w-full divide-y divide-slate-200 text-left">
-                  <view class="dt__head bg-slate-50">
-                    <view class="dt__row">
-                      <view
-                        v-for="column in TANK_LEVEL_COLUMNS"
-                        :key="column.key"
-                        class="dt__cell whitespace-nowrap py-3 text-xs font-semibold uppercase tracking-wide text-slate-500"
-                        :class="[
-                          column.width,
-                          column.align === 'right'
-                            ? 'pl-2 pr-3 text-right'
-                            : column.align === 'center'
-                              ? 'px-2 text-center'
-                              : 'px-2',
-                        ]"
-                      >
-                        {{ column.label }}
-                      </view>
-                    </view>
-                  </view>
-                  <view class="dt__body divide-y divide-slate-100 bg-white">
-                    <!-- 点任意一行打开详情 / 编辑弹层（没有编辑权限时同一层是只读详情）：
-                         手机屏幕窄，再挤一列「操作」按钮只会让表格更长 -->
-                    <view
-                      v-for="(record, index) in tankLevelTableData"
-                      :key="record.id || index"
-                      class="dt__row transition hover:bg-slate-50"
-                      @click="openTankLevelForm(record)"
-                    >
-                      <view class="dt__cell w-10 whitespace-nowrap px-2 py-2 text-center text-sm font-semibold text-slate-900">{{ (tankLevelPageNum - 1) * tankLevelPageSize + index + 1 }}</view>
-                      <view class="dt__cell w-24 whitespace-nowrap px-2 py-2 text-sm text-slate-600">{{ displayText(record.recordDate) }}</view>
-                      <view class="dt__cell w-20 whitespace-nowrap px-2 py-2 text-sm text-slate-600">{{ displayText(record.location) }}</view>
-                      <view class="dt__cell w-32 whitespace-normal break-words px-2 py-2 text-sm text-slate-700">{{ displayText(record.tankName) }}</view>
-                      <view class="dt__cell w-24 whitespace-nowrap py-2 pl-2 pr-3 text-right text-sm text-slate-600">{{ displayText(record.levelValue) }}</view>
-                      <view class="dt__cell w-24 whitespace-nowrap py-2 pl-2 pr-3 text-right text-sm font-semibold text-slate-900">{{ displayText(record.theoreticalWeight) }}</view>
-                      <!-- 图据：点开弹层看大图 / 拍照上传 / 删图。
-                           ⚠️ .stop 不能省：不拦的话会连带触发行点击，弹层与查看器一起打开 -->
-                      <view class="dt__cell w-16 whitespace-nowrap px-2 py-2 text-sm text-slate-600">
-                        <view
-                          class="thumb"
-                          :aria-label="record.images.length ? `查看照片（共 ${record.images.length} 张）` : '暂无照片'"
-                          @click.stop="openTankLevelImages(record)"
-                        >
-                          <wd-icon name="picture" size="12px" />
-                          <image
-                            v-if="record.images.length && !tankLevelHiddenThumbs[tankLevelThumbKey(record)]"
-                            class="thumb__img"
-                            :src="tankLevelThumbSrc(record)"
-                            mode="aspectFill"
-                            lazy-load
-                            alt="储罐液位照片"
-                            @error="handleTankLevelThumbError($event, record)"
-                          />
-                          <text v-if="record.images.length > 1" class="thumb__badge">{{ record.images.length }}</text>
-                        </view>
-                      </view>
-                    </view>
-                  </view>
+            <!-- 一行一条记录：罐名 + 日期属地 + 液位/质量 + 缩略图，一屏能看全，
+                 不用像改造前那样横向拖才能看到液位（394px 屏上原来只露前四列）。
+                 点任意一行打开详情 / 编辑弹层（没有编辑权限时同一层是只读详情）。 -->
+            <view v-else class="tl-list">
+              <view
+                v-for="(record, index) in tankLevelTableData"
+                :key="record.id || index"
+                class="tl-card"
+                @click="openTankLevelForm(record)"
+              >
+                <view class="tl-card__main">
+                  <text class="tl-card__name">{{ displayText(record.tankName) }}</text>
+                  <text class="tl-card__meta">
+                    {{ displayText(record.location) }} · {{ shortTankLevelDate(record.recordDate) }}
+                  </text>
                 </view>
-              </div>
-            </div>
+
+                <view class="tl-card__nums">
+                  <text class="tl-card__level">
+                    {{ displayText(record.levelValue) }}<text class="tl-card__unit">mm</text>
+                  </text>
+                  <text v-if="tankLevelWeightText(record)" class="tl-card__weight">
+                    {{ tankLevelWeightText(record) }}
+                  </text>
+                </view>
+
+                <!-- 图据：点开弹层看大图 / 拍照上传 / 删图。
+                     ⚠️ .stop 不能省：不拦的话会连带触发行点击，弹层与查看器一起打开 -->
+                <view
+                  v-if="record.images.length"
+                  class="tl-card__thumb"
+                  :aria-label="`查看照片（共 ${record.images.length} 张）`"
+                  @click.stop="openTankLevelImages(record)"
+                >
+                  <image
+                    v-if="!tankLevelHiddenThumbs[tankLevelThumbKey(record)]"
+                    class="tl-card__thumb-img"
+                    :src="tankLevelThumbSrc(record)"
+                    mode="aspectFill"
+                    lazy-load
+                    alt="储罐液位照片"
+                    @error="handleTankLevelThumbError($event, record)"
+                  />
+                  <text v-if="record.images.length > 1" class="tl-card__thumb-badge">
+                    {{ record.images.length }}
+                  </text>
+                </view>
+
+                <text class="tl-card__arrow">›</text>
+              </view>
+            </view>
           </div>
 
-          <!-- 记录说明：与线下台账表尾、电脑端一字不差。
-               分页停靠栏已不占文档流（见下方 .pager-dock），这块自然上移贴住表格。 -->
-          <div class="border-t border-slate-100 px-6 py-3 text-xs leading-relaxed text-slate-500">
+          <!-- 记录说明：与线下台账表尾、电脑端一字不差。 -->
+          <div class="tl-note">
             <p>记录说明：</p>
             <p>1. 实际重量与理论计算可能存在差异，以实际测量为准。</p>
             <p>2. 记录时间为每月月底下午3点</p>
           </div>
 
-        <!-- 分页停靠栏：形态同工单汇总那处（那边有完整说明） -->
-        <div v-if="tankLevelTotal > 0" class="pager-dock" :class="{ 'is-busy': tankLevelLoading }">
-          <!-- 事件载荷是 { value: N }，同工单汇总那处分页 -->
-          <wd-pagination
-            v-model="tankLevelPageNum"
-            :total="tankLevelTotal"
-            :page-size="tankLevelPageSize"
-            show-message
-            :hide-if-one-page="false"
-            @change="(event) => { getTankLevelPageData(event.value); scrollPageToTop() }"
-          />
-        </div>
+          <!-- 分页停靠栏：形态同工单汇总那处（那边有完整说明） -->
+          <div v-if="tankLevelTotal > 0" class="pager-dock" :class="{ 'is-busy': tankLevelLoading }">
+            <!-- 事件载荷是 { value: N }，同工单汇总那处分页 -->
+            <wd-pagination
+              v-model="tankLevelPageNum"
+              :total="tankLevelTotal"
+              :page-size="tankLevelPageSize"
+              show-message
+              :hide-if-one-page="false"
+              @change="(event) => { getTankLevelPageData(event.value); scrollPageToTop() }"
+            />
+          </div>
         </section>
 
         <!-- 表单弹层（新增 / 编辑 / 只读详情）与图据弹层。
@@ -6782,4 +6805,266 @@ onPullDownRefresh(async () => {
   color: var(--ui-text-3);
   font-variant-numeric: tabular-nums;
 }
+/* ===== 月底储罐液位记录（2026-12-01 重排）=====
+   改造前：四个筛选条件铺成 4 行 + 7 列表格横向滚。
+   改造后：一行工具栏 + 一行一条卡片，液位和质量不用横向拖就看得见。 */
+
+.tl-panel {
+  overflow: hidden;
+}
+
+/* 工具栏：日期区间 + 筛选 + 新增，固定一行 */
+.tl-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 10px;
+  border-bottom: 1px solid $ui-hairline;
+}
+
+.tl-range {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+
+.tl-range__sep {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: $ui-text-3;
+}
+
+/* 两枚日期在手机宽度上要挤在一行里：压小内边距与字号，并且不准折行 */
+.tl-range :deep(.date-field) {
+  padding: 6px 8px;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+  justify-content: center;
+}
+
+.tl-range :deep(.date-field__text) {
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tl-range :deep(.date-field__icon) {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 auto;
+}
+
+.tl-bar__btn {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 0 auto;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: $ui-radius-pill;
+  background-color: $ui-raise-2;
+  color: $ui-text-2;
+  font-size: 12px;
+  transition: background-color $ui-dur $ui-ease, color $ui-dur $ui-ease;
+}
+
+.tl-bar__btn.is-on {
+  background-color: $ui-accent-soft;
+  color: $ui-accent-text;
+}
+
+.tl-bar__caret {
+  font-size: 9px;
+  opacity: 0.7;
+}
+
+/* 新增：主行动，实心品牌色，一眼能找到 */
+.tl-bar__add {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 0 auto;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: $ui-radius-pill;
+  background-color: $ui-accent;
+  color: $ui-on-light;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.tl-bar__add:active {
+  opacity: 0.82;
+}
+
+/* 展开的筛选区 */
+.tl-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 12px 10px;
+  border-bottom: 1px solid $ui-hairline;
+}
+
+.tl-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tl-chip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 5px 12px;
+  border-radius: $ui-radius-pill;
+  background-color: $ui-raise-2;
+  color: $ui-text-2;
+  font-size: 12px;
+}
+
+.tl-chip.is-on {
+  background-color: $ui-accent-soft;
+  color: $ui-accent-text;
+}
+
+.tl-chip--ghost {
+  background-color: transparent;
+  border: 1px solid $ui-hairline;
+  color: $ui-text-3;
+}
+
+.tl-chip__caret {
+  font-size: 9px;
+  opacity: 0.7;
+}
+
+/* 一行一条记录 */
+.tl-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.tl-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+}
+
+.tl-card:active {
+  background-color: $ui-raise;
+}
+
+.tl-card + .tl-card {
+  border-top: 1px solid $ui-hairline;
+}
+
+.tl-card__main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.tl-card__name {
+  font-size: 15px;
+  font-weight: 600;
+  color: $ui-text;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tl-card__meta {
+  font-size: 12px;
+  color: $ui-text-3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tl-card__nums {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+}
+
+.tl-card__level {
+  font-size: 16px;
+  font-weight: 600;
+  color: $ui-text;
+  font-variant-numeric: tabular-nums;
+}
+
+.tl-card__unit {
+  margin-left: 2px;
+  font-size: 11px;
+  font-weight: 400;
+  color: $ui-text-3;
+}
+
+.tl-card__weight {
+  font-size: 11px;
+  color: $ui-text-3;
+  font-variant-numeric: tabular-nums;
+}
+
+.tl-card__thumb {
+  position: relative;
+  flex: 0 0 auto;
+  width: 44px;
+  height: 44px;
+  border-radius: $ui-radius-sm;
+  overflow: hidden;
+  background-color: $ui-raise-2;
+}
+
+.tl-card__thumb-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.tl-card__thumb-badge {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  min-width: 14px;
+  padding: 0 3px;
+  border-radius: 7px;
+  background-color: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  font-size: 9px;
+  line-height: 14px;
+  text-align: center;
+}
+
+.tl-card__arrow {
+  flex: 0 0 auto;
+  font-size: 16px;
+  color: $ui-text-3;
+  opacity: 0.6;
+}
+
+.tl-note {
+  padding: 10px 14px 12px;
+  border-top: 1px solid $ui-hairline;
+  font-size: 11px;
+  line-height: 1.6;
+  color: $ui-text-3;
+}
+
+.tl-note p + p {
+  margin-top: 2px;
+}
+
 </style>

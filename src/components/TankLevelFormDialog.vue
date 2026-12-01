@@ -316,7 +316,6 @@ async function fillLocationFromHistory(tankName) {
  * 为什么必须给候选而不是直接填第一名：罐名几百个，OCR 常错一两个字（"三氯氢硅"
  * vs "三氯氢硅"），直接填错的名字会污染数据，而且现场还得回头改。
  */
-const ocrPanelOpen = ref(false)
 const ocrBusy = ref(false)
 const ocrRawText = ref('')
 const ocrCandidates = ref([]) // [{ name, score }]
@@ -358,6 +357,20 @@ const recentTankNameOptions = computed(() => {
 
 /** 认不出时给的兜底候选：最近用过的 6 个，点一下就填 */
 const ocrFallbackNames = computed(() => recentTankNameOptions.value.slice(0, 6))
+
+/**
+ * 罐名下面那三个"点一下即填"（2026-12-01 使用方：我录过几乎所有设备，从里面挑就行）。
+ *
+ * <p>只取 3 个：一眼扫完不用选；剩下的仍在识别兜底列表里。当前已填的那个排最前，
+ * 这样"上次录的这台罐"永远在第一个位置。
+ */
+const quickTankNames = computed(() => {
+  const current = String(draft.value.tankName ?? '').trim()
+  const all = recentTankNameOptions.value
+  if (!current) return all.slice(0, 3)
+  const rest = all.filter((name) => normalizeName(name) !== normalizeName(current))
+  return [all.find((name) => normalizeName(name) === normalizeName(current)) || current, ...rest].slice(0, 3)
+})
 
 /** 归一化：去所有空白、全角空格、统一大写 —— OCR 常在名字中间插空格 */
 function normalizeName(value) {
@@ -561,7 +574,6 @@ function pickPhotoForOcr(source) {
 /** 用户点了某个候选：填进容器名称，并顺带把属地填上（复用"填了容器名就带属地"） */
 function applyOcrCandidate(name) {
   draft.value.tankName = name
-  ocrPanelOpen.value = false
   ocrCandidates.value = []
   ocrRawText.value = ''
   toast.success(`已填：${name}`)
@@ -667,7 +679,6 @@ function syncDraft() {
   draft.value = buildTankLevelDraft(props.record)
   clearPendingPhotos()
   clearTimeout(locationLookupTimer)
-  ocrPanelOpen.value = false
   ocrCandidates.value = []
   ocrRawText.value = ''
   ocrBusy.value = false
@@ -784,10 +795,9 @@ async function handleSave() {
       draft.value.levelValue = ''
       draft.value.theoreticalWeight = ''
       /*
-       * 识别面板也要收起来（2026-12-01）：保存后容器名保留着，面板里那些候选已经过期了，
+       * 识别结果也一起清掉（2026-12-01）：保存后容器名保留着，上一轮认出的候选已经过期，
        * 留着它挡在名称/液位之间，第二次录入时还得先划过去把它按掉。
        */
-      ocrPanelOpen.value = false
       ocrCandidates.value = []
       ocrRawText.value = ''
       ocrTried.value = false
@@ -870,22 +880,21 @@ async function handleDelete() {
       <view class="tlf__head">
         <text class="tlf__title">{{ title }}</text>
         <view class="tlf__close" @click="close">
-          <wd-icon name="close" size="18px" />
+          <wd-icon name="close" size="17px" />
         </view>
       </view>
 
-      <!-- ===== 表单 / 只读详情 ===== -->
-      <!-- 保存后停留时的反馈：本次已录入几条 + 刚保存的是哪台罐（使用方 Q3 要的） -->
+      <!-- 保存后停留时的反馈。2026-12-01 起压成一行：录下一条时它只是"存进去了"的确认，
+           不该占掉三行把表单往下推。 -->
       <view v-if="isNew && savedCount > 0" class="tlf__saved">
-        <text class="tlf__saved-title">本次已录入 {{ savedCount }} 条</text>
-        <text v-if="lastSavedText" class="tlf__saved-detail">刚保存：{{ lastSavedText }}</text>
-        <text class="tlf__saved-hint">液位和图据已清空，接着录下一个罐；容器名称保留着，改了再存。</text>
+        <text class="tlf__saved-title">已存 {{ savedCount }} 条</text>
+        <text v-if="lastSavedText" class="tlf__saved-detail">· {{ lastSavedText }}</text>
       </view>
 
       <scroll-view class="tlf__body" scroll-y>
         <!-- 只读详情：无编辑权限时把值按行铺出来，不做成灰掉的输入框
              （灰输入框点不动又像是坏了，不如直接给文本） -->
-        <template v-if="readOnly">
+        <view v-if="readOnly" class="tlf__ro">
           <view class="tlf__line">
             <text class="tlf__line-label">记录日期</text>
             <text class="tlf__line-value">{{ draft.recordDate || '/' }}</text>
@@ -906,243 +915,215 @@ async function handleDelete() {
             <text class="tlf__line-label">理论质量 (kg)</text>
             <text class="tlf__line-value">{{ draft.theoreticalWeight || '/' }}</text>
           </view>
-        </template>
+          <view class="tlf__line">
+            <text class="tlf__line-label">图据</text>
+            <text class="tlf__line-value">{{ imageCount ? `${imageCount} 张` : '/' }}</text>
+          </view>
+          <view v-if="imageCount" class="tlf__row-link" @click="openRecordImages">
+            <text class="tlf__row-link-text">看大图 / 补拍 / 删除</text>
+            <text class="tlf__row-link-arrow">›</text>
+          </view>
+        </view>
 
-        <template v-else>
-          <view class="tlf__field">
-            <text class="tlf__label">记录日期</text>
-            <!-- variant="inline"：表单里不要胶囊，和下面几行的值一样右对齐 -->
-            <DateField v-model="draft.recordDate" variant="inline" placeholder="请选择记录日期" />
+        <!-- ===== 编辑态：按干活的顺序排三块 ===== -->
+        <view v-else class="tlf__form">
+          <!-- 日期：默认今天，绝大多数时候不用动，所以压成一行小字 -->
+          <view class="tlf__meta">
+            <text class="tlf__meta-label">记录日期</text>
+            <DateField v-model="draft.recordDate" variant="inline" />
           </view>
 
-          <!-- 属地：可填可选。聚焦即列全部、打字即收窄（2026-10-20 取消「选择」按钮） -->
-          <view class="tlf__field-wrap">
-            <view class="tlf__field">
-              <text class="tlf__label">属地</text>
+          <!-- ① 是哪个罐 -->
+          <view class="tlf__block">
+            <view class="tlf__block-head">
+              <text class="tlf__label">是哪个罐</text>
+              <text class="tlf__label-hint">点名字即填</text>
+            </view>
+
+            <view class="tlf__name-row" :class="{ 'is-focus': activeField === 'equipment' }">
+              <input
+                v-model="draft.tankName"
+                class="tlf__name-input"
+                :adjust-position="false"
+                type="text"
+                placeholder="写罐名，或拍名字牌"
+                placeholder-class="ui-placeholder"
+                @focus="showSuggestions('equipment')"
+                @blur="hideSuggestionsSoon"
+                @input="onTankNameInput"
+              />
+              <view class="tlf__name-cam" @click="pickPhotoForOcr('camera')">
+                <wd-icon name="camera" size="18px" />
+              </view>
+            </view>
+
+            <!-- 最近录过的三个：点一下直接填（使用方：我录过几乎所有设备，从里面挑就行） -->
+            <view v-if="quickTankNames.length" class="tlf__chips">
+              <view
+                v-for="name in quickTankNames"
+                :key="name"
+                class="tlf__chip"
+                :class="{ 'is-on': name === draft.tankName }"
+                @click="applyOcrCandidate(name)"
+              >
+                {{ name }}
+              </view>
+            </view>
+
+            <!-- 打字时给台账候选（台账里没有的罐照样能手打进去） -->
+            <view
+              v-if="activeField === 'equipment' && (equipmentSuggestions.length || equipmentSearching || equipmentMoreHint)"
+              class="tlf__list"
+            >
+              <text v-if="equipmentSearching && !equipmentSuggestions.length" class="tlf__list-empty">
+                正在读取设备台账…
+              </text>
+              <view
+                v-for="item in equipmentSuggestions"
+                :key="item.name"
+                class="tlf__list-item"
+                @click="pickEquipment(item)"
+              >
+                <text class="tlf__list-name">{{ item.name }}</text>
+                <text v-if="item.spec" class="tlf__list-sub">{{ item.spec }}</text>
+              </view>
+              <text v-if="equipmentMoreHint" class="tlf__list-hint">{{ equipmentMoreHint }}</text>
+              <text v-else-if="!equipmentSearching && !equipmentSuggestions.length" class="tlf__list-empty">
+                没有匹配的设备，可直接手打名称。
+              </text>
+            </view>
+
+            <!-- 认名字的三态：识别中 / 认出来了 / 没认出来 -->
+            <view v-if="ocrBusy" class="tlf__list">
+              <text class="tlf__list-empty">识别中…（约 2~4 秒）</text>
+            </view>
+            <view v-else-if="ocrCandidates.length" class="tlf__list">
+              <text class="tlf__list-hint">是这个罐吗？点一下填入：</text>
+              <view
+                v-for="item in ocrCandidates"
+                :key="item.name"
+                class="tlf__list-item"
+                @click="applyOcrCandidate(item.name)"
+              >
+                <text class="tlf__list-name">{{ item.name }}</text>
+                <text class="tlf__list-arrow">›</text>
+              </view>
+              <text class="tlf__list-hint">都不对？直接在框里改。</text>
+            </view>
+            <view v-else-if="ocrTried" class="tlf__list">
+              <text class="tlf__list-hint">这张没认出名字。下面是最近录过的，点一下填入：</text>
+              <view
+                v-for="name in ocrFallbackNames"
+                :key="name"
+                class="tlf__list-item"
+                @click="applyOcrCandidate(name)"
+              >
+                <text class="tlf__list-name">{{ name }}</text>
+                <text class="tlf__list-arrow">›</text>
+              </view>
+              <text v-if="!ocrFallbackNames.length" class="tlf__list-empty">
+                还没有录过的容器名，直接在框里手打即可。
+              </text>
+            </view>
+
+            <!-- 属地：填了罐名就自动带出来，改了以填的为准 -->
+            <view class="tlf__sub-row" :class="{ 'is-focus': activeField === 'location' }">
+              <text class="tlf__sub-label">属地</text>
               <input
                 v-model="draft.location"
-                class="tlf__input"
-              :adjust-position="false"
+                class="tlf__sub-input"
+                :adjust-position="false"
                 type="text"
-                placeholder="如：4#"
+                placeholder="不填也行"
                 placeholder-class="ui-placeholder"
                 @focus="showSuggestions('location')"
                 @blur="hideSuggestionsSoon"
                 @input="locationAutoFilled = false; lastLocationHint = ''"
               />
             </view>
+            <text v-if="lastLocationHint" class="tlf__hint">{{ lastLocationHint }}</text>
 
-            <!-- 属地自动填充的说明：只在真的自动填过时出现，用户一改就消失 -->
-            <text v-if="lastLocationHint" class="tlf__auto-hint">{{ lastLocationHint }}</text>
-
-            <view v-if="activeField === 'location' && locationSuggestions.length" class="tlf__suggest">
+            <view v-if="activeField === 'location' && locationSuggestions.length" class="tlf__list">
               <view
                 v-for="item in locationSuggestions"
                 :key="item"
-                class="tlf__suggest-item"
+                class="tlf__list-item"
                 @click="pickLocation(item)"
               >
-                <text>{{ item }}</text>
-                <text v-if="item === draft.location" class="tlf__suggest-flag">当前</text>
+                <text class="tlf__list-name">{{ item }}</text>
+                <text v-if="item === draft.location" class="tlf__list-flag">当前</text>
               </view>
-              <text class="tlf__suggest-hint">列表里没有的属地，直接打在框里即可。</text>
+              <text class="tlf__list-hint">列表里没有的属地，直接打在框里即可。</text>
             </view>
           </view>
 
-          <!-- 容器名称：候选来自设备台账（聚焦列全部、打字收窄），也能直接手打 ——
-               台账里没有的设备照样要录得进去，所以不做成「只能选」 -->
-          <view class="tlf__field-wrap">
-            <view class="tlf__field">
-              <text class="tlf__label">容器名称</text>
+          <!-- ② 液位：这一步只有一个数，给足字号 -->
+          <view class="tlf__block">
+            <view class="tlf__block-head">
+              <text class="tlf__label">液位</text>
+              <text class="tlf__label-hint">抄液位表上的数</text>
+            </view>
+
+            <view class="tlf__level-row">
+              <!-- type="digit" 而不是 number：抄表是带小数的，number 键盘在部分机型上没有小数点 -->
               <input
-                v-model="draft.tankName"
-                class="tlf__input"
-              :adjust-position="false"
-                type="text"
-                placeholder="请填写容器名称"
+                v-model="draft.levelValue"
+                class="tlf__level-input"
+                :adjust-position="false"
+                type="digit"
+                placeholder="—"
                 placeholder-class="ui-placeholder"
-                @focus="showSuggestions('equipment')"
-                @blur="hideSuggestionsSoon"
-                @input="onTankNameInput"
+              />
+              <text class="tlf__level-unit">mm</text>
+            </view>
+
+            <view class="tlf__sub-row">
+              <text class="tlf__sub-label">理论质量</text>
+              <input
+                v-model="draft.theoreticalWeight"
+                class="tlf__sub-input"
+                :adjust-position="false"
+                type="digit"
+                placeholder="kg，可不填"
+                placeholder-class="ui-placeholder"
               />
             </view>
-
-            <!--
-              认容器名（2026-12-01 重做）。
-
-              使用方平时的顺序是：先拍液位照、再拍设备名称照 → 填液位 → 认名字。
-              所以这里**只认设备名称照**，不再让人在缩略图里猜该点哪一张
-              （老界面写着「点下面任意一张，用它识别」，可列表里同时有液位表照片）。
-
-              候选只从「他录过的容器名」里出（原因见 recognizeTankName 里的注释），
-              认不出就给最近用过的几个点一下填入，不再把单据模板的示例字段当候选。
-            -->
-            <view class="tlf__ocr">
-              <view class="tlf__ocr-head">
-                <text class="tlf__ocr-label">拍罐体上的名称牌，自动认名字</text>
-                <text class="tlf__ocr-toggle" @click="ocrPanelOpen = !ocrPanelOpen">
-                  {{ ocrPanelOpen ? '收起' : '识别' }}
-                </text>
-              </view>
-
-              <view v-if="ocrPanelOpen" class="tlf__ocr-body">
-                <text class="tlf__ocr-hint">对着罐体上的名称牌拍一张（别拍液位表）：</text>
-
-                <view class="tlf__ocr-actions">
-                  <view class="tlf__photo-btn tlf__photo-btn--primary" @click="pickPhotoForOcr('camera')">
-                    <wd-icon name="camera" size="14px" />
-                    <text class="tlf__photo-text">拍名称牌</text>
-                  </view>
-                  <view class="tlf__photo-btn" @click="pickPhotoForOcr('album')">
-                    <wd-icon name="picture" size="14px" />
-                    <text class="tlf__photo-text">相册里的名称牌</text>
-                  </view>
-                </view>
-
-                <text v-if="ocrBusy" class="tlf__ocr-busy">识别中…（约 2~4 秒）</text>
-
-                <block v-if="ocrCandidates.length">
-                  <text class="tlf__ocr-hint">是这个罐吗？点一下填入：</text>
-                  <view
-                    v-for="item in ocrCandidates"
-                    :key="item.name"
-                    class="tlf__ocr-candidate"
-                    @click="applyOcrCandidate(item.name)"
-                  >
-                    <text class="tlf__ocr-candidate-name">{{ item.name }}</text>
-                    <text class="tlf__ocr-candidate-arrow">›</text>
-                  </view>
-                  <text class="tlf__ocr-hint">都不对？直接在「容器名称」里手打。</text>
-                </block>
-
-                <block v-else-if="ocrTried && !ocrBusy">
-                  <text class="tlf__ocr-hint">这张没认出名字。下面是最近录过的，点一下填入：</text>
-                  <view
-                    v-for="name in ocrFallbackNames"
-                    :key="'recent-' + name"
-                    class="tlf__ocr-candidate"
-                    @click="applyOcrCandidate(name)"
-                  >
-                    <text class="tlf__ocr-candidate-name">{{ name }}</text>
-                    <text class="tlf__ocr-candidate-arrow">›</text>
-                  </view>
-                  <text v-if="!ocrFallbackNames.length" class="tlf__ocr-hint">
-                    还没有录过的容器名，直接在「容器名称」里手打即可。
-                  </text>
-                </block>
-              </view>
-            </view>
-
-            <view
-              v-if="activeField === 'equipment' && (equipmentSuggestions.length || equipmentSearching || equipmentMoreHint)"
-              class="tlf__suggest"
-            >
-              <text v-if="equipmentSearching && !equipmentSuggestions.length" class="tlf__suggest-empty">
-                正在读取设备台账…
-              </text>
-              <view
-                v-for="item in equipmentSuggestions"
-                :key="item.name"
-                class="tlf__suggest-item"
-                @click="pickEquipment(item)"
-              >
-                <view class="tlf__suggest-main">
-                  <text class="tlf__suggest-text">{{ item.name }}</text>
-                  <text v-if="item.spec" class="tlf__suggest-sub">{{ item.spec }}</text>
-                </view>
-              </view>
-              <text v-if="equipmentMoreHint" class="tlf__suggest-hint">{{ equipmentMoreHint }}</text>
-              <text v-else-if="!equipmentSearching && !equipmentSuggestions.length" class="tlf__suggest-empty">
-                没有匹配的设备，可直接手打名称。
-              </text>
-            </view>
           </view>
 
-          <view class="tlf__field">
-            <text class="tlf__label">容器液位 (mm)</text>
-            <!-- type="digit" 而不是 number：抄表是带小数的，number 键盘在部分机型上没有小数点 -->
-            <input
-              v-model="draft.levelValue"
-              class="tlf__input"
-              :adjust-position="false"
-              type="digit"
-              placeholder="—"
-              placeholder-class="ui-placeholder"
-            />
-          </view>
-
-          <view class="tlf__field">
-            <text class="tlf__label">理论质量 (kg)</text>
-            <input
-              v-model="draft.theoreticalWeight"
-              class="tlf__input"
-              :adjust-position="false"
-              type="digit"
-              placeholder="—"
-              placeholder-class="ui-placeholder"
-            />
-          </view>
-
-          <!--
-            新增：图据随数据一起存（照片只能先攥在手里，保存拿到 id 之后才传，见 :557 的说明）。
-
-            编辑：同样要看图 / 补图（使用方 2026-11-18 指出「少了些功能」）。
-            这行本来就有 id，所以不需要先选后传，直接复用页面级的图据弹层：
-            看大图、补拍、删除都在那里，水印逻辑也只有一份。
-          -->
-          <view v-if="isNew" class="tlf__media">
-            <view class="tlf__media-head">
+          <!-- ③ 图据：两个方块，一张液位照、一张名称牌 -->
+          <view class="tlf__block">
+            <view class="tlf__block-head">
               <text class="tlf__label">图据</text>
-              <text class="tlf__media-hint">液位照、现场照，随记录一起保存</text>
+              <text class="tlf__label-hint">{{ isNew ? '随记录一起保存' : imageCount ? `${imageCount} 张` : '还没有' }}</text>
             </view>
 
-            <view v-if="pendingPhotos.length" class="tlf__thumbs">
-              <PhotoGrid
-                :items="pendingPhotos"
-                delete-text="移除"
-                @delete-selected="removePhotos"
-              />
+            <view v-if="isNew && pendingPhotos.length" class="tlf__thumbs">
+              <PhotoGrid :items="pendingPhotos" delete-text="移除" @delete-selected="removePhotos" />
             </view>
 
-            <view class="tlf__photo-actions">
-              <view class="tlf__photo-btn" @click="pickPhotos('camera')">
-                <wd-icon name="camera" size="14px" />
-                <text class="tlf__photo-text">拍照</text>
+            <view v-if="isNew" class="tlf__shots">
+              <view class="tlf__shot" @click="pickPhotos('camera')">
+                <wd-icon name="camera" size="20px" />
+                <text class="tlf__shot-text">液位照</text>
               </view>
-              <view class="tlf__photo-btn" @click="pickPhotos('album')">
-                <wd-icon name="picture" size="14px" />
-                <text class="tlf__photo-text">从相册</text>
+              <view class="tlf__shot" @click="pickPhotoForOcr('camera')">
+                <wd-icon name="camera" size="20px" />
+                <text class="tlf__shot-text">名称牌</text>
               </view>
             </view>
-          </view>
 
-          <!-- 编辑态：已经有 id，点一下直接进图据弹层（看大图 / 补拍 / 删除）。 -->
-          <view v-else class="tlf__media">
-            <view class="tlf__media-head">
-              <text class="tlf__label">图据</text>
-              <text class="tlf__media-hint">{{ imageCount ? `${imageCount} 张` : '还没有' }}</text>
-            </view>
-
-            <view class="tlf__images" @click="openRecordImages">
-              <text class="tlf__images-text">
+            <!-- 编辑态：这行本来就有 id，点一下直接进图据弹层（看大图 / 补拍 / 删除） -->
+            <view v-else class="tlf__row-link" @click="openRecordImages">
+              <text class="tlf__row-link-text">
                 {{ imageCount ? '看大图 / 补拍 / 删除' : '点这里拍照或从相册补一张' }}
               </text>
-              <text class="tlf__images-arrow">›</text>
+              <text class="tlf__row-link-arrow">›</text>
             </view>
           </view>
-
-          <text class="tlf__tip">
-            同一天可以录入多条记录：月底同一天各容器各记一条即可。
-          </text>
-        </template>
+        </view>
       </scroll-view>
 
-      <!--
-        底部操作条（2026-11-18 使用方：「最底部的颜色跟环境不搭，按钮也不好看，有的凸出到屏幕外」）
-        → 不再用 wd-button 的 error/primary（蓝色与红色都跟这套暖纸色系打架），
-        改成三种自己画的块：删除=淡红字底、取消=发丝线描边、保存=品牌色实心且吃掉剩余宽度。
-        任何一项都不再写死宽度，靠 flex + min-width:0 保证不出屏。
-      -->
+      <!-- 底部：只留主按钮（2026-12-01 使用方：取消和保存一样重，误触白填；关闭统一在右上角 ✕） -->
       <view class="tlf__footer">
         <view
           v-if="!readOnly && !isNew && canDelete"
@@ -1151,12 +1132,7 @@ async function handleDelete() {
         >
           {{ deleting ? '删除中…' : '删除' }}
         </view>
-        <view v-if="!readOnly" class="tlf__btn tlf__btn--ghost" @click="close">取消</view>
-        <view
-          v-if="!readOnly"
-          class="tlf__btn tlf__btn--primary"
-          @click="handleSave"
-        >
+        <view v-if="!readOnly" class="tlf__btn tlf__btn--primary" @click="handleSave">
           {{ saving ? '保存中…' : isNew ? '保存并继续' : '保存' }}
         </view>
         <view v-else class="tlf__btn tlf__btn--primary" @click="close">关闭</view>
@@ -1166,164 +1142,50 @@ async function handleDelete() {
 </template>
 
 <style scoped lang="scss">
+/*
+  液位记录弹层（2026-12-01 按使用方的干活顺序重排）。
+
+  三块：①是哪个罐 → ②液位 → ③图据。底部只留主按钮，关闭统一在右上角 ✕。
+  高度必须是确定值（100% ← popupStyle 的 86vh）：uni 的 scroll-view 内层是 height:100%，
+  父级只有 max-height 时解析成 auto，内容再长也滚不动（2026-11-30 修过一次，别退回去）。
+*/
 .tlf {
   display: flex;
-  /*
-    height: 100% 必须留着（2026-11-30 修复）：
-    原来的注释写着「内容长时由 max-height 封顶，内容区自己滚」，但中间那块是 uni 的
-    scroll-view —— 它内部三层 div 都是 height: 100%。父级（这里）高度是 auto 时，
-    100% 解析不出来、退化成内容高度，于是内层 clientHeight == scrollHeight：手势滚不动，
-    超出的部分还被上面的 overflow: hidden 裁掉。保存一条后会多出「本次已录入 1 条」那条
-    提示（约 112px），内容正好被顶过 86vh，用户看到的就是"录第二条时卡住、但还能打字"。
-    给确定高度（100%，由弹层根节点的 86vh 解析而来）后滚动立刻恢复。
-    代价：内容短时弹层不再贴着内容收，仍是满 86vh（与设备/物料/采购三个表单弹层一致）。
-  */
+  flex-direction: column;
+  width: 100%;
   height: 100%;
   max-height: 86vh;
-  flex-direction: column;
-  /* 弹层自己裁边：内容再长也不许把底部按钮顶出可视区（2026-11-18） */
   overflow: hidden;
+  background-color: $ui-sheet-fill;
+  color: $ui-text;
 
-  /* 水印画布：挪出可视区但不 display:none —— 隐藏的 canvas 在部分平台导不出像素 */
+  /* 水印画布挪到屏幕外：只给它读像素，不参与布局 */
   &__watermark {
     position: fixed;
-    top: -10000px;
-    left: -10000px;
+    top: 0;
+    left: -9999px;
+    opacity: 0;
+    pointer-events: none;
   }
 
   &__grabber {
-    width: 72rpx;
+    flex-shrink: 0;
+    width: 64rpx;
     height: 8rpx;
-    margin: 20rpx auto 0;
+    margin: 12rpx auto 0;
     border-radius: $ui-radius-pill;
     background-color: $ui-raise-3;
-  }
-
-  /* 图片识别容器名称：默认只占一行，点「识别」才展开 */
-  &__ocr {
-    margin-top: 12rpx;
-  }
-
-  &__ocr-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-
-  &__ocr-label {
-    color: $ui-text-3;
-    font-size: 22rpx;
-  }
-
-  &__ocr-toggle {
-    padding: 6rpx 18rpx;
-    border: 1px solid $ui-border;
-    border-radius: 999rpx;
-    color: $ui-accent-text;
-    font-size: 22rpx;
-  }
-
-  &__ocr-body {
-    margin-top: 12rpx;
-    padding: 16rpx;
-    border-radius: $ui-radius-md;
-    background-color: $ui-surface-2;
-  }
-
-  &__ocr-hint {
-    display: block;
-    margin-bottom: 10rpx;
-    color: $ui-text-3;
-    font-size: 22rpx;
-    line-height: 1.4;
-  }
-
-  &__ocr-actions {
-    display: flex;
-    gap: 16rpx;
-  }
-
-  &__ocr-busy {
-    display: block;
-    margin-top: 12rpx;
-    color: $ui-accent-text;
-    font-size: 22rpx;
-  }
-
-  /* 候选一行一个，行高按"能稳稳点中"给（88rpx ≈ 46pt），不再是细条 */
-  &__ocr-candidate {
-    display: flex;
-    min-height: 88rpx;
-    align-items: center;
-    justify-content: space-between;
-    margin-top: 10rpx;
-    padding: 0 22rpx;
-    border-radius: $ui-radius-md;
-    background-color: $ui-surface;
-
-    &:active {
-      background-color: $ui-raise-3;
-    }
-  }
-
-  &__ocr-candidate-name {
-    color: $ui-text;
-    font-size: 28rpx;
-  }
-
-  &__ocr-candidate-arrow {
-    color: $ui-text-3;
-    font-size: 28rpx;
-  }
-
-  /* 属地自动填充的说明：一行小字，贴在属地输入框下面 */
-  &__auto-hint {
-    display: block;
-    margin: 8rpx 0 0 2rpx;
-    color: $ui-accent-text;
-    font-size: 22rpx;
-    line-height: 1.4;
-  }
-
-  /* 保存后停留的反馈条：贴在标题下面、滚动区上面，不跟着内容滚走 */
-  &__saved {
-    display: flex;
-    flex-direction: column;
-    gap: 4rpx;
-    margin: 0 32rpx 12rpx;
-    padding: 16rpx 20rpx;
-    border-radius: $ui-radius-md;
-    background-color: $ui-surface-2;
-  }
-
-  &__saved-title {
-    color: $ui-text;
-    font-size: 26rpx;
-    font-weight: 600;
-  }
-
-  &__saved-detail {
-    color: $ui-accent-text;
-    font-size: 24rpx;
-  }
-
-  &__saved-hint {
-    color: $ui-text-3;
-    font-size: 22rpx;
-    line-height: 1.45;
   }
 
   &__head {
     display: flex;
     align-items: center;
-    gap: 12rpx;
-    padding: 24rpx 32rpx 16rpx;
+    justify-content: space-between;
+    flex-shrink: 0;
+    padding: 14rpx 28rpx 6rpx;
   }
 
   &__title {
-    min-width: 0;
-    flex: 1;
-    color: $ui-text;
     font-size: 34rpx;
     font-weight: 600;
     letter-spacing: 0.01em;
@@ -1331,283 +1193,412 @@ async function handleDelete() {
 
   &__close {
     display: flex;
-    width: 56rpx;
-    height: 56rpx;
-    flex-shrink: 0;
     align-items: center;
     justify-content: center;
-    border-radius: 50%;
-    background-color: $ui-raise-2;
-    color: $ui-text-3;
+    width: 56rpx;
+    height: 56rpx;
+    border-radius: $ui-radius-pill;
+    background-color: $ui-raise;
+    color: $ui-text-2;
 
     &:active {
       background-color: $ui-raise-3;
-      color: $ui-text;
     }
   }
 
+  /* 保存后的确认：压成一行，别把表单往下推 */
+  &__saved {
+    display: flex;
+    align-items: center;
+    flex-shrink: 0;
+    gap: 8rpx;
+    margin: 4rpx 28rpx 8rpx;
+    padding: 12rpx 18rpx;
+    border-radius: $ui-radius-md;
+    background-color: $ui-surface-2;
+  }
+
+  &__saved-title {
+    flex-shrink: 0;
+    font-size: 24rpx;
+    font-weight: 600;
+    color: $ui-accent-text;
+  }
+
+  &__saved-detail {
+    flex: 1;
+    min-width: 0;
+    font-size: 24rpx;
+    color: $ui-text-3;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* 中间滚动区：height 由父级的确定高度 + flex 分出来 */
   &__body {
-    // scroll-view 必须有确定高度才会滚动；键盘弹起时靠 flex 把剩余空间吃掉
-    min-height: 0;
-    // flex-basis 必须是 0：只写 flex-grow 时基准还是内容高度，内容一长就把
-    // 底部的「删除/取消/保存」一起顶上去（2026-11-18 使用方反馈）
     flex: 1 1 auto;
-    overscroll-behavior: contain;
-    // uni 的 uni-scroll-view 自带 width: 100%，而 100% 不扣边框，会平白溢出 2px
+    min-height: 0;
     width: auto;
-    border-top: 1px solid $ui-hairline;
-    padding: 8rpx 32rpx 8rpx;
+    padding: 0 28rpx;
+    overscroll-behavior: contain;
   }
 
-  // 带候选的字段：整块（字段行 + 候选）共用一条底分隔线，
-  // 免得候选铺开后在中间多出一条横线
-  &__field-wrap {
-    border-bottom: 1px solid $ui-hairline;
+  &__form {
+    padding-bottom: 8rpx;
+  }
 
-    .tlf__field {
-      border-bottom: 0;
+  /* 日期：默认今天，绝大多数时候不用动，所以只给一行小字 */
+  &__meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12rpx 4rpx 2rpx;
+  }
+
+  &__meta-label {
+    font-size: 24rpx;
+    color: $ui-text-3;
+  }
+
+  &__block {
+    padding: 20rpx 0 6rpx;
+
+    & + & {
+      border-top: 1px solid $ui-hairline;
     }
   }
 
-  &__suggest {
-    margin: 0 0 14rpx;
-    /* 一次只露 4 条（每条 76rpx），再多就在框里上下滑 —— 使用方 2026-11-18：
-       「选项太多了，只需要 4 个就行了，然后可以上下滑动」 */
+  &__block-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12rpx;
+    margin-bottom: 14rpx;
+  }
+
+  &__label {
+    font-size: 26rpx;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: $ui-text-2;
+  }
+
+  &__label-hint {
+    font-size: 23rpx;
+    color: $ui-text-3;
+  }
+
+  /* ① 罐名：一行大输入 + 右侧相机按钮 */
+  &__name-row {
+    display: flex;
+    align-items: center;
+    gap: 12rpx;
+    height: 96rpx;
+    padding: 0 12rpx 0 22rpx;
+    box-sizing: border-box;
+    border: 1px solid transparent;
+    border-radius: $ui-radius-md;
+    background-color: $ui-surface-2;
+
+    &.is-focus {
+      border-color: $ui-accent-strong;
+      background-color: $ui-surface;
+    }
+  }
+
+  &__name-input {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    font-size: 32rpx;
+    font-weight: 600;
+    color: $ui-text;
+  }
+
+  &__name-cam {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    width: 68rpx;
+    height: 68rpx;
+    border-radius: $ui-radius-pill;
+    border: 1px solid $ui-hairline;
+    background-color: $ui-surface;
+    color: $ui-accent;
+
+    &:active {
+      background-color: $ui-accent-soft;
+    }
+  }
+
+  /* 最近录过的三个名字 */
+  &__chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10rpx;
+    margin-top: 12rpx;
+  }
+
+  &__chip {
+    max-width: 100%;
+    padding: 10rpx 20rpx;
+    border-radius: $ui-radius-pill;
+    background-color: $ui-raise;
+    font-size: 24rpx;
+    line-height: 1.35;
+    color: $ui-text-2;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+
+    &:active {
+      background-color: $ui-raise-3;
+    }
+
+    &.is-on {
+      background-color: $ui-accent-soft;
+      color: $ui-accent-text;
+    }
+  }
+
+  /* 候选列表：台账 / 识别结果 / 属地，三种共用一套样式 */
+  &__list {
+    margin-top: 10rpx;
+    padding: 6rpx 0;
     max-height: 352rpx;
     overflow-x: hidden;
     overflow-y: auto;
     overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
-    border: 1px solid $ui-border;
     border-radius: $ui-radius-md;
     background-color: $ui-surface-2;
   }
 
-  &__suggest-item {
+  &__list-item {
     display: flex;
-    /* 让 76rpx 就是整条的高度（含上下 padding），才能按「4 条 = 304rpx」算上限 */
-    box-sizing: border-box;
-    min-height: 76rpx;
     align-items: center;
     justify-content: space-between;
-    gap: 16rpx;
-    padding: 14rpx 20rpx;
-    color: $ui-text;
-    font-size: 27rpx;
-
-    & + & {
-      border-top: 1px solid $ui-hairline;
-    }
-
-    &:active {
-      background-color: $ui-surface-3;
-    }
-  }
-
-  &__suggest-main {
-    display: flex;
-    min-width: 0;
-    flex: 1;
-    flex-direction: column;
-    gap: 4rpx;
-  }
-
-  &__suggest-text {
-    font-size: 27rpx;
-  }
-
-  &__suggest-sub {
-    color: $ui-text-3;
-    font-size: 22rpx;
-  }
-
-  &__suggest-flag {
-    flex-shrink: 0;
-    color: $ui-accent-text;
-    font-size: 22rpx;
-  }
-
-  &__suggest-hint,
-  &__suggest-empty {
-    display: block;
-    padding: 14rpx 20rpx;
-    color: $ui-text-3;
-    font-size: 22rpx;
-    line-height: 1.5;
-  }
-
-  /* 「列表里没有的属地…」这句贴在候选框底部，滑动候选时它不会跟着跑掉 */
-  &__suggest-hint {
-    position: sticky;
-    bottom: 0;
-    border-top: 1px solid $ui-hairline;
-    background-color: $ui-surface-2;
-  }
-
-  &__field {
-    display: flex;
-    min-height: 96rpx;
-    align-items: center;
-    gap: 16rpx;
-    border-bottom: 1px solid $ui-hairline;
-  }
-
-  &__label {
-    flex-shrink: 0;
-    color: $ui-text-2;
-    font-size: 28rpx;
-    // 500 而不是 400：底膜抬亮之后正文与标签的灰度差变小了，
-    // 靠字重把"这是字段名"重新立起来（深色下 400 会糊成一片）
-    font-weight: 500;
-  }
-
-  &__input {
-    min-width: 0;
-    flex: 1;
-    padding: 16rpx 0;
-    background-color: transparent;
-    color: $ui-text;
-    font-size: 28rpx;
-    text-align: right;
-  }
-
-  /* ===== 图据（新增时先选好，保存后一起传）===== */
-  &__media {
-    padding: 20rpx 0 8rpx;
-    border-bottom: 1px solid $ui-hairline;
-  }
-
-  &__media-head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-  }
-
-  &__media-hint {
-    color: $ui-text-3;
-    font-size: 22rpx;
-  }
-
-  // 网格样式全在 PhotoGrid 里，这里只留外边距
-  &__thumbs {
-    padding: 16rpx 0 4rpx;
-  }
-
-  &__photo-actions {
-    display: flex;
-    gap: 16rpx;
-    padding: 16rpx 0 8rpx;
-  }
-
-  &__photo-btn {
-    display: flex;
-    height: 76rpx;
-    align-items: center;
-    gap: 6rpx;
-    padding: 0 26rpx;
-    border-radius: $ui-radius-pill;
-    background-color: $ui-raise-2;
-    color: $ui-text-2;
-    font-size: 26rpx;
+    gap: 12rpx;
+    min-height: 80rpx;
+    padding: 0 22rpx;
 
     &:active {
       background-color: $ui-raise-3;
+    }
+  }
+
+  &__list-name {
+    flex: 1;
+    min-width: 0;
+    font-size: 28rpx;
+    color: $ui-text;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &__list-sub {
+    flex-shrink: 0;
+    font-size: 22rpx;
+    color: $ui-text-3;
+  }
+
+  &__list-arrow {
+    flex-shrink: 0;
+    font-size: 30rpx;
+    color: $ui-text-3;
+  }
+
+  &__list-flag {
+    flex-shrink: 0;
+    font-size: 21rpx;
+    color: $ui-accent;
+  }
+
+  &__list-hint,
+  &__list-empty {
+    display: block;
+    padding: 8rpx 22rpx;
+    font-size: 22rpx;
+    line-height: 1.5;
+    color: $ui-text-3;
+  }
+
+  /* 次要一行：属地、理论质量 */
+  &__sub-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16rpx;
+    min-height: 78rpx;
+    padding: 0 4rpx;
+
+    &.is-focus {
       color: $ui-text;
     }
   }
 
-  // 主要动作（识别面板里的「拍名称牌」）：实心品牌色，一眼看出先点它
-  &__photo-btn--primary {
-    background-color: $ui-accent;
-    color: $ui-on-light;
+  &__sub-label {
+    flex-shrink: 0;
+    font-size: 25rpx;
+    color: $ui-text-3;
+  }
+
+  &__sub-input {
+    flex: 1;
+    min-width: 0;
+    height: 78rpx;
+    font-size: 27rpx;
+    text-align: right;
+    color: $ui-text;
+  }
+
+  &__hint {
+    display: block;
+    padding: 0 4rpx 6rpx;
+    font-size: 22rpx;
+    line-height: 1.5;
+    color: $ui-text-3;
+  }
+
+  /* ② 液位：这块只有一个数，给足字号 */
+  &__level-row {
+    display: flex;
+    align-items: flex-end;
+    gap: 12rpx;
+    padding: 0 4rpx;
+  }
+
+  &__level-input {
+    flex: 1;
+    min-width: 0;
+    height: 108rpx;
+    font-size: 60rpx;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: $ui-text;
+  }
+
+  &__level-unit {
+    flex-shrink: 0;
+    padding-bottom: 24rpx;
+    font-size: 26rpx;
+    color: $ui-text-3;
+  }
+
+  /* ③ 图据：两个方块 */
+  &__thumbs {
+    margin-bottom: 14rpx;
+  }
+
+  &__shots {
+    display: flex;
+    gap: 16rpx;
+  }
+
+  &__shot {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10rpx;
+    height: 176rpx;
+    border-radius: $ui-radius-md;
+    border: 1px dashed $ui-raise-3;
+    background-color: $ui-surface-2;
+    color: $ui-text-2;
 
     &:active {
-      background-color: $ui-accent-strong;
-      color: $ui-on-light;
+      background-color: $ui-raise;
     }
   }
 
-  // 编辑态的图据入口：整行可点，一行字 + 一个箭头（比放一堆缩略图省地方）
-  &__images {
+  &__shot-text {
+    font-size: 24rpx;
+  }
+
+  &__row-link {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    margin-top: 12rpx;
-    padding: 22rpx 24rpx;
-    border-radius: 12rpx;
-    background-color: $ui-raise-2;
-
-    &:active {
-      background-color: $ui-raise-3;
-    }
+    min-height: 84rpx;
+    padding: 0 4rpx;
+    border-top: 1px solid $ui-hairline;
   }
 
-  &__images-text {
+  &__row-link-text {
+    flex: 1;
+    min-width: 0;
+    font-size: 26rpx;
     color: $ui-text-2;
-    font-size: 27rpx;
   }
 
-  &__images-arrow {
+  &__row-link-arrow {
+    flex-shrink: 0;
+    font-size: 30rpx;
     color: $ui-text-3;
-    font-size: 32rpx;
   }
 
-  &__tip {
-    display: block;
-    padding: 16rpx 0 0;
-    color: $ui-text-3;
-    font-size: 24rpx;
-    line-height: 1.6;
+  /* 只读详情 */
+  &__ro {
+    padding: 4rpx 0 8rpx;
   }
 
   &__line {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 20rpx;
-    padding: 24rpx 0;
+    gap: 16rpx;
+    min-height: 88rpx;
     border-bottom: 1px solid $ui-hairline;
+
+    &:last-child {
+      border-bottom: none;
+    }
   }
 
   &__line-label {
-    color: $ui-text-2;
-    font-size: 28rpx;
+    flex-shrink: 0;
+    font-size: 25rpx;
+    color: $ui-text-3;
   }
 
   &__line-value {
+    flex: 1;
+    min-width: 0;
+    font-size: 27rpx;
+    text-align: right;
     color: $ui-text;
-    font-size: 28rpx;
-    font-weight: 600;
+    overflow-wrap: anywhere;
   }
 
   &__footer {
     display: flex;
     align-items: center;
-    gap: 14rpx;
-    /* 不许被内容挤压（2026-11-18） */
     flex-shrink: 0;
-    /*
-      底栏不吃自己的底色、也不画分隔线：弹层本体的底色已经统一，
-      再叠一层白 + 一条线就成了「上下两块拼起来」（使用方 2026-11-18 第二次反馈）
-    */
+    gap: 14rpx;
+    /* 底栏不吃自己的底色、也不画分隔线：弹层本体的底色已经统一 */
     padding: 12rpx 28rpx;
     /* 全面屏底部手势条让开 */
     padding-bottom: 12rpx;
   }
 
   /*
-    三种按钮都自己画，不用 wd-button 的 error/primary：
-    蓝实心 + 红描边跟这套暖纸色系差得太远，而且写死宽度在窄屏上会顶出屏幕。
+    按钮自己画，不用 wd-button 的 error/primary：
+    写死宽度在窄屏上会顶出屏幕，靠 flex + min-width:0 保证不出屏。
   */
   &__btn {
     display: flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
-    height: 76rpx;
+    height: 84rpx;
     padding: 0 30rpx;
     border-radius: $ui-radius-pill;
-    font-size: 27rpx;
+    font-size: 28rpx;
     font-weight: 500;
     line-height: 1;
     white-space: nowrap;
@@ -1624,14 +1615,7 @@ async function handleDelete() {
       color: $ui-danger;
     }
 
-    /* 取消：只有一圈发丝线，和背景同色系 */
-    &--ghost {
-      border: 1px solid $ui-hairline;
-      background-color: transparent;
-      color: $ui-text-2;
-    }
-
-    /* 保存：品牌色实心，吃掉剩下的宽度；min-width:0 保证再长的文案也只占剩余空间 */
+    /* 保存：品牌色实心，吃掉剩下的宽度 */
     &--primary {
       flex: 1;
       min-width: 0;
@@ -1648,7 +1632,9 @@ async function handleDelete() {
   color: $ui-text-3;
 }
 
-.tlf__input::placeholder {
+.tlf__name-input::placeholder,
+.tlf__sub-input::placeholder,
+.tlf__level-input::placeholder {
   color: $ui-text-3;
 }
 </style>
