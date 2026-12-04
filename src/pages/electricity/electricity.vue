@@ -10,6 +10,7 @@ import PanelState from '../../components/PanelState.vue'
 import PageTitle from '../../components/PageTitle.vue'
 import { usePageFrame } from '../../composables/usePageFrame'
 import { useEdgeSwipe } from '../../composables/useEdgeSwipe'
+import AppPopup from '../../components/AppPopup.vue'
 
 /*
  * 电费（手机端，2026-11-04）
@@ -118,6 +119,14 @@ const errorText = ref('')
 const monthly = ref(null)
 const bill = ref(null)
 
+/*
+ * 国网实际电费（2026-12-04）
+ * 一个月一张账单：实际总额只有 admin 能录能看；四组按预提那版比例分。
+ * actual = null 表示这个月还没录（不是加载失败）。
+ */
+const actual = ref(null)
+const actualMonths = ref([])
+
 /** 金额只有 admin 能看 */
 const showMoney = computed(() => isAdmin())
 
@@ -129,9 +138,13 @@ const fallbackHint = ref('')
 
 /** 取某个月的汇总 + 预提单；没有抄表期就抛错，交给上层判断 */
 async function fetchMonth(targetMonth) {
-  const [monthlyRes, billRes] = await Promise.all([
+  const [monthlyRes, billRes, actualRes] = await Promise.all([
     request.get('/api/electricity/monthly', { params: { month: targetMonth } }),
     request.get('/api/electricity/bill', { params: { month: targetMonth } }),
+    // 实际电费只有 admin 能看；失败也当"没录"，不拖垮整页（下面还有预提单要看）
+    showMoney.value
+      ? request.get('/api/electricity/actual', { params: { month: targetMonth } }).catch(() => null)
+      : null,
   ])
   const monthlyBody = monthlyRes.data || {}
   const billBody = billRes.data || {}
@@ -139,6 +152,8 @@ async function fetchMonth(targetMonth) {
   if (billBody.success === false) throw new Error(billBody.msg || '预提单加载失败')
   const monthlyData = monthlyBody.data || null
   const billData = billBody.data || null
+  const actualBody = actualRes?.data || {}
+  const actualData = actualBody.success === false ? null : actualBody.data || null
   /*
    * 2026-11-04：只有一期、而且那一期跨月时，按 08:00 日窗口折算后落在本月天数是 0
    * ⇒ 总电量 0，但"月末补"又把整期量补了进来 ⇒ 四组几十万、总电量 0，自相矛盾。
@@ -149,7 +164,7 @@ async function fetchMonth(targetMonth) {
   if (total <= 0 || estimate <= 0) {
     throw new Error('这个月的抄表期不足，算不出当月用量')
   }
-  return { monthly: monthlyData, bill: billData }
+  return { monthly: monthlyData, bill: billData, actual: actualData }
 }
 
 /**
@@ -173,6 +188,7 @@ async function load() {
       const first = await fetchMonth(month.value)
       monthly.value = first.monthly
       bill.value = first.bill
+      actual.value = first.actual
     } catch (inner) {
       // 本月没数据 → 往前找最多 6 个月
       let found = null
@@ -193,15 +209,19 @@ async function load() {
       month.value = found.month
       monthly.value = found.monthly
       bill.value = found.bill
+      actual.value = found.actual
       fallbackHint.value = `${original.replace('-', ' 年 ')} 月还没有抄表数据，已自动显示 ${found.month.replace('-', ' 年 ')} 月`
     }
   } catch (e) {
     errorText.value = e?.response?.data?.msg || e?.message || '加载失败'
     monthly.value = null
     bill.value = null
+    actual.value = null
   } finally {
     loading.value = false
   }
+  // 往月入口与当前月无关，成功拿到数据后再补一次即可（失败不提示，属于附加信息）
+  if (!errorText.value) loadActualMonths()
 }
 
 onMounted(load)
@@ -215,6 +235,101 @@ function shiftMonth(delta) {
   const [y, m] = month.value.split('-').map(Number)
   const d = new Date(y, m - 1 + delta, 1)
   month.value = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+  load()
+}
+
+/* ================= 国网实际电费（2026-12-04） ================= */
+
+/** 已录过的月份（往月入口）：只列有记录的，新的在前 */
+async function loadActualMonths() {
+  if (!showMoney.value) return
+  try {
+    const res = await request.get('/api/electricity/actual/months', { params: { limit: 12 } })
+    const body = res.data || {}
+    actualMonths.value = Array.isArray(body.data) ? body.data : []
+  } catch {
+    actualMonths.value = []
+  }
+}
+
+const actualOpen = ref(false)
+const actualAmount = ref('')
+const actualKwh = ref('')
+const actualSaving = ref(false)
+
+function openActual() {
+  actualAmount.value = actual.value ? String(actual.value.totalAmount) : ''
+  actualKwh.value = actual.value?.totalKwh ? String(actual.value.totalKwh) : ''
+  actualOpen.value = true
+}
+
+/**
+ * 分账预览：用「已锁定的快照」优先，没有才用当前预提单。
+ * 算法与后端一致 —— 前三组四舍五入到分，最后一组补差，合计正好等于总额。
+ */
+const actualShares = computed(() => {
+  if (actual.value?.shares?.length) return actual.value.shares
+  return bill.value?.shares || []
+})
+
+const actualPreview = computed(() => {
+  const total = Number(actualAmount.value)
+  const rows = actualShares.value
+  if (!rows.length || !Number.isFinite(total) || total <= 0) return ''
+  const lines = []
+  let allocated = 0
+  rows.forEach((row, index) => {
+    let amount
+    if (index === rows.length - 1) {
+      amount = total - allocated
+    } else {
+      amount = Math.round(total * Number(row.ratio || 0) * 100) / 100
+      allocated += amount
+    }
+    lines.push(`${row.section} ${fmt2(amount)} 元`)
+  })
+  lines.push(`合计 ${fmt2(total)} 元`)
+  return lines.join('\n')
+})
+
+async function saveActual() {
+  if (actualSaving.value) return
+  const total = Number(actualAmount.value)
+  if (!Number.isFinite(total) || total <= 0) {
+    uni.showToast({ title: '填一个大于 0 的金额', icon: 'none' })
+    return
+  }
+  const kwhText = String(actualKwh.value || '').trim()
+  const kwh = kwhText ? Number(kwhText) : null
+  if (kwhText && (!Number.isFinite(kwh) || kwh <= 0)) {
+    uni.showToast({ title: '电量填大于 0 的数，或留空', icon: 'none' })
+    return
+  }
+  actualSaving.value = true
+  try {
+    const res = await request.post('/api/electricity/actual', {
+      month: month.value,
+      totalAmount: total,
+      totalKwh: kwh,
+    })
+    const body = res.data || {}
+    if (body.success === false) throw new Error(body.msg || '保存失败')
+    actual.value = body.data || null
+    actualOpen.value = false
+    uni.showToast({ title: '已保存，四组已按比例分好', icon: 'none' })
+    loadActualMonths()
+  } catch (e) {
+    uni.showToast({ title: e?.response?.data?.msg || e?.message || '保存失败，稍后再试', icon: 'none' })
+  } finally {
+    actualSaving.value = false
+  }
+}
+
+/** 往月点一下就切到那个月，仍停在预提单页签 */
+function jumpToMonth(target) {
+  if (!target || target === month.value) return
+  month.value = target
+  view.value = 'bill'
   load()
 }
 
@@ -668,6 +783,78 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
           <view v-if="negativeHint" class="el-share-warn">{{ negativeHint }}</view>
         </view>
 
+        <!--
+          国网实际电费（2026-12-04）
+          国网每个月只给一个总额，四组各摊多少要按预提那版比例算。
+          所以这里只让人填两个数（总额、电量选填），分账结果当场给出来，
+          不用先保存再回去看自己算得对不对。
+        -->
+        <view v-if="showMoney" class="el-card">
+          <view class="el-card-title">国网实际电费</view>
+
+          <template v-if="actual">
+            <view class="el-actual-total">
+              <text class="el-actual-amount">{{ fmt2(actual.totalAmount) }}</text>
+              <text class="el-actual-unit">元</text>
+            </view>
+            <view class="el-actual-sub">
+              <text>{{ actual.month }} 国网账单</text>
+              <template v-if="actual.unitPrice">
+                <text class="el-actual-dot">·</text>
+                <text>单价 {{ actual.unitPrice }} 元/度</text>
+              </template>
+              <template v-if="actual.totalKwh">
+                <text class="el-actual-dot">·</text>
+                <text>{{ fmt(actual.totalKwh) }} 度</text>
+              </template>
+            </view>
+
+            <view class="el-actual-row el-actual-row--head">
+              <text class="el-actual-name">组</text>
+              <text class="el-actual-pct">比例</text>
+              <text class="el-actual-money">实际</text>
+            </view>
+            <view v-for="row in actual.shares" :key="row.section" class="el-actual-row">
+              <text class="el-actual-name">{{ row.section }}</text>
+              <text class="el-actual-pct">{{ Math.round(Number(row.ratio) * 1000) / 10 }}%</text>
+              <text class="el-actual-money">{{ fmt2(row.actualAmount) }} 元</text>
+            </view>
+            <view class="el-actual-row el-actual-row--sum">
+              <text class="el-actual-name">合计</text>
+              <text class="el-actual-pct"></text>
+              <text class="el-actual-money">{{ fmt2(actual.shareTotal) }} 元</text>
+            </view>
+
+            <view class="el-actual-note">
+              比例锁在 {{ actual.lockedAt }} 那版预提单上；以后改总额也按它分，不会因为改读数变形。
+            </view>
+            <view class="el-actual-btn el-actual-btn--ghost" hover-class="el-tap" @tap="openActual">改金额</view>
+          </template>
+
+          <template v-else>
+            <view class="el-actual-empty">
+              这个月的国网电费还没录。填一次总额，四组按上面这版预提比例自动分好，合计不会差一分。
+            </view>
+            <view class="el-actual-btn" hover-class="el-tap" @tap="openActual">录实际电费</view>
+          </template>
+        </view>
+
+        <!-- 往月实际：只列录过的月份，点一下切过去，不给第二个列表页 -->
+        <view v-if="showMoney && actualMonths.length" class="el-card">
+          <view class="el-card-title">往月实际</view>
+          <view
+            v-for="row in actualMonths"
+            :key="row.month"
+            class="el-past-row"
+            hover-class="el-tap"
+            @tap="jumpToMonth(row.month)"
+          >
+            <text class="el-past-month">{{ row.month }}</text>
+            <text class="el-past-money">{{ fmt2(row.totalAmount) }} 元</text>
+            <text class="el-past-go">›</text>
+          </view>
+        </view>
+
         <view v-if="!showMoney" class="el-hint">
           电费金额只对管理员显示；你看到的是电量与单价，金额请找厂长或财务
         </view>
@@ -708,6 +895,48 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
       </view>
     </view>
   </view>
+
+  <!--
+    录实际电费（2026-12-04）
+    账单只有一个总额，四组由后端按锁定的预提比例分；这里多给一行"分完是多少"的预览，
+    填错一个数字当场就能看出来，不用保存完再回去对。
+  -->
+  <AppPopup
+    v-model="actualOpen"
+    position="bottom"
+    round
+    custom-style="background-color: var(--ui-surface);"
+    @close="actualOpen = false"
+  >
+    <view class="el-actual-sheet">
+      <view class="el-fix-head">
+        <text class="el-fix-title">{{ actual ? '改实际电费' : '录实际电费' }}</text>
+        <text class="el-fix-close" @click="actualOpen = false">关闭</text>
+      </view>
+      <view class="el-actual-sheet-month">{{ month }} 国网账单</view>
+
+      <text class="el-actual-label">实际电费总额（元）</text>
+      <input
+        v-model="actualAmount"
+        class="el-fix-input"
+        type="digit"
+        placeholder="照账单填，例如 20346.5"
+        :focus="true"
+      />
+
+      <text class="el-actual-label">实际总电量（度，选填）</text>
+      <input v-model="actualKwh" class="el-fix-input" type="digit" placeholder="填了能算实际单价" />
+
+      <view v-if="actualPreview" class="el-actual-preview">{{ actualPreview }}</view>
+
+      <view class="el-fix-actions">
+        <view class="el-fix-btn el-fix-btn--ghost" @click="actualOpen = false">取消</view>
+        <view class="el-fix-btn el-fix-btn--primary" :class="{ 'is-busy': actualSaving }" @click="saveActual">
+          {{ actualSaving ? '保存中…' : '保存' }}
+        </view>
+      </view>
+    </view>
+  </AppPopup>
   </view>
 </template>
 
@@ -1470,4 +1699,187 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
   line-height: 1.6;
   color: var(--ui-text-2);
 }
+
+/* ================= 国网实际电费（2026-12-04） ================= */
+.el-actual-total {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+}
+
+.el-actual-amount {
+  font-size: 30px;
+  font-weight: 700;
+  line-height: 1.15;
+  color: var(--ui-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.el-actual-unit {
+  font-size: 13px;
+  color: var(--ui-text-2);
+}
+
+.el-actual-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--ui-text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.el-actual-dot {
+  margin: 0 5px;
+  color: var(--ui-text-3);
+}
+
+.el-actual-row {
+  display: flex;
+  align-items: center;
+  padding: 6px 0;
+  border-bottom: 1px dashed var(--ui-border);
+}
+
+.el-actual-row--head {
+  margin-top: 8px;
+  padding: 0 0 4px;
+  border-bottom: 0;
+}
+
+.el-actual-row--head .el-actual-name,
+.el-actual-row--head .el-actual-pct,
+.el-actual-row--head .el-actual-money {
+  font-size: 11px;
+  color: var(--ui-text-3);
+}
+
+.el-actual-row--sum {
+  border-bottom: 0;
+  padding-top: 8px;
+}
+
+.el-actual-row--sum .el-actual-name,
+.el-actual-row--sum .el-actual-money {
+  font-weight: 700;
+  color: var(--ui-text);
+}
+
+.el-actual-name {
+  flex: 1;
+  font-size: 13px;
+  color: var(--ui-text);
+}
+
+.el-actual-pct {
+  min-width: 46px;
+  text-align: right;
+  font-size: 12px;
+  color: var(--ui-text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.el-actual-money {
+  min-width: 92px;
+  text-align: right;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ui-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.el-actual-note {
+  margin-top: 10px;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--ui-text-2);
+}
+
+.el-actual-empty {
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--ui-text-2);
+}
+
+/* 两个按钮都按 44px 高：一只手在车间也点得中 */
+.el-actual-btn {
+  margin-top: 12px;
+  height: 44px;
+  line-height: 44px;
+  text-align: center;
+  border-radius: 10px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ui-on-accent);
+  background: var(--ui-accent);
+}
+
+.el-actual-btn--ghost {
+  color: var(--ui-accent);
+  background: var(--ui-raise-2);
+}
+
+/* 往月：一行一个月，整行可点 */
+.el-past-row {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 6px 0;
+  border-bottom: 1px dashed var(--ui-border);
+}
+
+.el-past-row:last-child {
+  border-bottom: 0;
+}
+
+.el-past-month {
+  flex: 1;
+  font-size: 13px;
+  color: var(--ui-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.el-past-money {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ui-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.el-past-go {
+  margin-left: 8px;
+  font-size: 15px;
+  color: var(--ui-text-3);
+}
+
+/* 录入弹层 */
+.el-actual-sheet {
+  padding: 12px 14px calc(14px + env(safe-area-inset-bottom, 0px));
+}
+
+.el-actual-sheet-month {
+  margin-top: 10px;
+  font-size: 13px;
+  color: var(--ui-text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.el-actual-label {
+  display: block;
+  margin-top: 14px;
+  font-size: 12px;
+  color: var(--ui-text-2);
+}
+
+.el-actual-preview {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--ui-raise-2);
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--ui-text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: pre-line;
+}
+
 </style>
