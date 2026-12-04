@@ -12,20 +12,23 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
  */
 
 const hide = vi.fn()
+const minimize = vi.fn()
+const isVisible = vi.fn()
 const quit = vi.fn()
 const error = vi.fn()
+const info = vi.fn()
 const alert = vi.fn()
 const confirm = vi.fn()
 
 vi.mock('element-plus', () => ({
-  ElMessage: { error: (...args) => error(...args), success: () => {} },
+  ElMessage: { error: (...args) => error(...args), info: (...args) => info(...args), success: () => {} },
   ElMessageBox: {
     alert: (...args) => alert(...args),
     confirm: (...args) => confirm(...args),
   },
 }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }))
-vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => ({ hide }) }))
+vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => ({ hide, minimize, isVisible }) }))
 vi.mock('@tauri-apps/plugin-process', () => ({ exit: (...args) => quit(...args) }))
 
 const HINT_KEY = 'hnd-desktop-tray-hint-shown'
@@ -36,6 +39,8 @@ beforeEach(() => {
   localStorage.clear()
   vi.clearAllMocks()
   hide.mockResolvedValue(undefined)
+  minimize.mockResolvedValue(undefined)
+  isVisible.mockResolvedValue(false)
   quit.mockResolvedValue(undefined)
   alert.mockResolvedValue('confirm')
 })
@@ -55,12 +60,14 @@ describe('收进托盘前第一次解释一句', () => {
     expect(localStorage.getItem(HINT_KEY)).toBe('1')
   })
 
-  it('第二次 minimize：不再弹窗，直接收起', async () => {
+  it('第二次 minimize：不再弹说明框，但照样提示一句再收起（1.0.47）', async () => {
     localStorage.setItem(HINT_KEY, '1')
     const { performClose } = await load()
     await performClose('minimize')
 
     expect(alert).not.toHaveBeenCalled()
+    expect(info).toHaveBeenCalledTimes(1)
+    expect(String(info.mock.calls[0][0]?.message ?? info.mock.calls[0][0])).toContain('托盘')
     expect(hide).toHaveBeenCalledTimes(1)
   })
 
@@ -129,5 +136,54 @@ describe('失败必须喊出来（1.0.2 的教训又犯了一次）', () => {
     const { listen } = await import('@tauri-apps/api/event')
     await installDesktopCloseBehavior()
     expect(listen).not.toHaveBeenCalled()
+  })
+})
+
+/*
+ * 1.0.47（2026-12-04）：使用方在 1.0.46 上又撞到「点 ✕ 没反应」。
+ * 现场量的结论是：最小化按钮照常生效，✕ 点下去既不收起也不报错 ——
+ * hide() 自己认为收好了，窗口其实还在。这里钉住兜底与留痕。
+ */
+describe('收起必须真的收起来（1.0.47 抓到的 hide 空转）', () => {
+  it('hide 返回成功但窗口还看得见：退化成最小化，并如实算成功', async () => {
+    localStorage.setItem(HINT_KEY, '1')
+    isVisible.mockResolvedValueOnce(true)
+    const { hideToTray } = await load()
+
+    await expect(hideToTray()).resolves.toBe(true)
+    expect(minimize).toHaveBeenCalledTimes(1)
+    expect(error).not.toHaveBeenCalled()
+  })
+
+  it('最小化也失败：照样喊「收不到托盘」，不许静默', async () => {
+    localStorage.setItem(HINT_KEY, '1')
+    isVisible.mockResolvedValueOnce(true)
+    minimize.mockRejectedValueOnce(new Error('nope'))
+    const { hideToTray } = await load()
+
+    await expect(hideToTray()).resolves.toBe(false)
+    expect(error.mock.calls[0][0]).toContain('收不到托盘')
+  })
+
+  it('每一步都留痕：performClose 和 hide 的结果都能读回来', async () => {
+    localStorage.setItem(HINT_KEY, '1')
+    const { performClose } = await load()
+    const { readTrace } = await import('../../src/desktop/desktopTrace')
+
+    await performClose('minimize')
+    const steps = readTrace().join('\n')
+    expect(steps).toContain('performClose action=minimize')
+    expect(steps).toContain('hide:ok')
+    expect(steps).toContain('hide:done visible=false')
+  })
+
+  it('连点两颗 ✕ 只收一次，不排队', async () => {
+    localStorage.setItem(HINT_KEY, '1')
+    const { performClose } = await load()
+
+    const [first, second] = await Promise.all([performClose('minimize'), performClose('minimize')])
+    expect(first).toBe(true)
+    expect(second).toBe(false)
+    expect(hide).toHaveBeenCalledTimes(1)
   })
 })

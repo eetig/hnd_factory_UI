@@ -16,6 +16,7 @@
  */
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
+import { trace } from '../../desktop/desktopTrace'
 
 defineProps({
   /**
@@ -69,6 +70,8 @@ async function toggleMaximize() {
 }
 
 async function close() {
+  // 1.0.47：先落一笔「点击确实到了按钮」，排障时用它区分「没点到」和「点了没反应」
+  trace('btn:close')
   if (!win.value) {
     // 没拿到窗口句柄（初始化失败 / 跑在网页版里）也要说话，不能装作点了
     ElMessage.error('当前环境没有窗口控制权限，关不掉')
@@ -76,8 +79,10 @@ async function close() {
   }
   try {
     await win.value.close()
+    trace('btn:close:ok')
   } catch (e) {
     // 1.0.44 之前这里是空 catch：权限缺失 → IPC 被拒 → 界面毫无反应
+    trace(`btn:close:error ${e?.message || e}`)
     ElMessage.error(`关不掉窗口：${e?.message || e}`)
   }
 }

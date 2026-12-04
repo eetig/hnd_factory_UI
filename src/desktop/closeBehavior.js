@@ -25,8 +25,18 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { exit } from '@tauri-apps/plugin-process'
 import { IS_DESKTOP } from '../api/base'
 import { getCloseAction } from './closePreference'
+import { trace } from './desktopTrace'
 
 const TRAY_HINT_KEY = 'hnd-desktop-tray-hint-shown'
+
+/**
+ * 正在关的那一次（2026-12-04，1.0.47）。
+ * 1.0.47 起每次收起前会先提示 0.8 秒，连点两颗 ✕ 不该排队收两次；
+ * 弹着「每次问我」的时候再点，也不该叠出第二个框。
+ */
+let closing = false
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function askChoice() {
   try {
@@ -82,11 +92,44 @@ export async function hideToTray() {
   const win = getCurrentWindow()
   try {
     await win.hide()
-    return true
+    trace('hide:ok')
   } catch (e) {
+    trace(`hide:error ${e?.message || e}`)
     ElMessage.error(`收不到托盘：${e?.message || e}`)
     return false
   }
+
+  /*
+   * 1.0.47：hide() 会「成功返回但窗口没动」。
+   *
+   * 2026-12-04 在这台机器上抓到的：最小化按钮照常生效，✕ 点下去既没收起、
+   * 也没有任何报错 —— 因为 hide() 自己认为收好了。Tauri 记的可见性和窗口
+   * 实际状态错位时就会这样，使用者看到的就是「点了没反应」。
+   *
+   * 所以收完回头问一句：还看得见，就退化成最小化（同一意图里更硬的动作），
+   * 再不行才报错。绝不静默返回成功。
+   */
+  let visible = null
+  try {
+    visible = typeof win.isVisible === 'function' ? await win.isVisible() : null
+  } catch {
+    /* 句柄已经没了：当作收起成功 */
+    visible = null
+  }
+  trace(`hide:done visible=${visible}`)
+
+  if (visible === true) {
+    try {
+      await win.minimize()
+      trace('hide:fallback minimize')
+      return true
+    } catch (e) {
+      trace(`minimize:error ${e?.message || e}`)
+      ElMessage.error(`收不到托盘：${e?.message || e}`)
+      return false
+    }
+  }
+  return true
 }
 
 export async function quitApp() {
@@ -101,16 +144,36 @@ export async function quitApp() {
 
 /** 按偏好执行一次关闭。抽出来是为了能单测（不依赖 Tauri 事件）。 */
 export async function performClose(action = getCloseAction()) {
-  if (action === 'minimize') {
-    if (!trayHintShown()) await explainTrayOnce()
-    return hideToTray()
+  if (closing) {
+    trace(`performClose:busy action=${action}`)
+    return false
   }
-  if (action === 'quit') return quitApp()
+  closing = true
+  trace(`performClose action=${action}`)
+  try {
+    if (action === 'minimize') {
+      if (!trayHintShown()) {
+        await explainTrayOnce()
+        return await hideToTray()
+      }
+      /*
+       * 1.0.47（使用方原话：「保持收进托盘，但每次都提示一句」）：
+       * 窗口一没，人就以为程序死了。每次都先说一句再收，0.8 秒，
+       * 短到不碍事，长到能看清。
+       */
+      ElMessage.info({ message: '已收到托盘，程序还在后台跑（左键点托盘图标回来）', duration: 1600 })
+      await wait(800)
+      return await hideToTray()
+    }
+    if (action === 'quit') return await quitApp()
 
-  const choice = await askChoice()
-  if (choice === 'hide') return hideToTray()
-  if (choice === 'exit') return quitApp()
-  return false
+    const choice = await askChoice()
+    if (choice === 'hide') return await hideToTray()
+    if (choice === 'exit') return await quitApp()
+    return false
+  } finally {
+    closing = false
+  }
 }
 
 export async function installDesktopCloseBehavior() {

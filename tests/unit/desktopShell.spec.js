@@ -212,8 +212,8 @@ describe('关闭按钮默认直接收起，偏好可改', () => {
     const source = read('src/desktop/closeBehavior.js')
     expect(source).toContain("from './closePreference'")
     expect(source).toContain("if (action === 'minimize') {")
-    expect(source).toContain('return hideToTray()')
-    expect(source).toContain("if (action === 'quit') return quitApp()")
+    expect(source).toContain('return await hideToTray()')
+    expect(source).toContain("if (action === 'quit') return await quitApp()")
     // 弹窗只出现在 ask 分支之后（先认 minimize / quit，剩下的才问）
     const askCall = 'const choice = await askChoice()'
     expect(source).toContain(askCall)
