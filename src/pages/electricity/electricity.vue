@@ -272,6 +272,16 @@ const actualShares = computed(() => {
   return bill.value?.shares || []
 })
 
+/**
+ * 这个月连预提单都没有（四组比例全 0）时不许录：
+ * 后端的四组是「前三组按比例、最后一组补差」，比例全 0 会把整笔钱都压到最后一组。
+ */
+const actualNoRatio = computed(() => {
+  const rows = actualShares.value
+  if (!rows.length) return true
+  return !rows.some((row) => Number(row.ratio || 0) > 0)
+})
+
 const actualPreview = computed(() => {
   const total = Number(actualAmount.value)
   const rows = actualShares.value
@@ -294,6 +304,10 @@ const actualPreview = computed(() => {
 
 async function saveActual() {
   if (actualSaving.value) return
+  if (actualNoRatio.value) {
+    uni.showToast({ title: '这个月还没抄表，先补抄表再来录', icon: 'none' })
+    return
+  }
   const total = Number(actualAmount.value)
   if (!Number.isFinite(total) || total <= 0) {
     uni.showToast({ title: '填一个大于 0 的金额', icon: 'none' })
@@ -928,10 +942,17 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
       <input v-model="actualKwh" class="el-fix-input" type="digit" placeholder="填了能算实际单价" />
 
       <view v-if="actualPreview" class="el-actual-preview">{{ actualPreview }}</view>
+      <view v-else-if="actualNoRatio" class="el-actual-preview el-actual-preview--warn">
+        这个月还没有抄表数据，算不出四组比例。先补抄表，再回来录实际电费。
+      </view>
 
       <view class="el-fix-actions">
         <view class="el-fix-btn el-fix-btn--ghost" @click="actualOpen = false">取消</view>
-        <view class="el-fix-btn el-fix-btn--primary" :class="{ 'is-busy': actualSaving }" @click="saveActual">
+        <view
+          class="el-fix-btn el-fix-btn--primary"
+          :class="{ 'is-busy': actualSaving, 'is-disabled': actualNoRatio }"
+          @click="saveActual"
+        >
           {{ actualSaving ? '保存中…' : '保存' }}
         </view>
       </view>
@@ -1880,6 +1901,16 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
   color: var(--ui-text-2);
   font-variant-numeric: tabular-nums;
   white-space: pre-line;
+}
+
+.el-actual-preview--warn {
+  background: var(--ui-amber-50);
+  color: var(--ui-amber-800);
+  white-space: normal;
+}
+
+.el-fix-btn.is-disabled {
+  opacity: 0.45;
 }
 
 </style>
