@@ -60,14 +60,16 @@ describe('收进托盘前第一次解释一句', () => {
     expect(localStorage.getItem(HINT_KEY)).toBe('1')
   })
 
-  it('第二次 minimize：不再弹说明框，但照样提示一句再收起（1.0.47）', async () => {
+  it('第二次 minimize：不弹框、不提示，直接收起（1.0.48 点下去就走）', async () => {
     localStorage.setItem(HINT_KEY, '1')
     const { performClose } = await load()
-    await performClose('minimize')
 
+    const started = Date.now()
+    await performClose('minimize')
+    // 1.0.47 在这里硬等 0.8 秒，使用方读起来就是「卡」；现在必须立刻收
+    expect(Date.now() - started).toBeLessThan(50)
     expect(alert).not.toHaveBeenCalled()
-    expect(info).toHaveBeenCalledTimes(1)
-    expect(String(info.mock.calls[0][0]?.message ?? info.mock.calls[0][0])).toContain('托盘')
+    expect(info).not.toHaveBeenCalled()
     expect(hide).toHaveBeenCalledTimes(1)
   })
 

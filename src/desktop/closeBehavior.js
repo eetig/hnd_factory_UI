@@ -11,6 +11,10 @@
  *   所以第一次真的收进托盘前，解释一次「收到右下角托盘了、左键点图标回来」，
  *   localStorage 记住只解释一次，之后照旧安静收起。
  *
+ * 第四轮（2026-12-08，1.0.48）：「点击 X，过了一会才关闭窗口，像是很卡的样子」。
+ *   1.0.47 每次收起前先弹提示并等 0.8 秒，慢就是错。现在点下去立刻收起，
+ *   那句每次提示取消（窗口都没了，提示也看不见），只保留第一次的说明框。
+ *
  * 分工：
  *   · Rust 侧（src-tauri/src/lib.rs）拦下 CloseRequested 并发 `app://close-requested`；
  *   · 这里只读偏好、执行动作。改文案/加选项不用重编 Rust。
@@ -31,12 +35,9 @@ const TRAY_HINT_KEY = 'hnd-desktop-tray-hint-shown'
 
 /**
  * 正在关的那一次（2026-12-04，1.0.47）。
- * 1.0.47 起每次收起前会先提示 0.8 秒，连点两颗 ✕ 不该排队收两次；
- * 弹着「每次问我」的时候再点，也不该叠出第二个框。
+ * 连点两颗 ✕ 不该排队收两次；弹着「每次问我」的时候再点，也不该叠出第二个框。
  */
 let closing = false
-
-const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function askChoice() {
   try {
@@ -152,17 +153,13 @@ export async function performClose(action = getCloseAction()) {
   trace(`performClose action=${action}`)
   try {
     if (action === 'minimize') {
-      if (!trayHintShown()) {
-        await explainTrayOnce()
-        return await hideToTray()
-      }
       /*
-       * 1.0.47（使用方原话：「保持收进托盘，但每次都提示一句」）：
-       * 窗口一没，人就以为程序死了。每次都先说一句再收，0.8 秒，
-       * 短到不碍事，长到能看清。
+       * 1.0.48（使用方原话：「点击 X，过了一会才关闭窗口，像是很卡的样子」）：
+       * 1.0.47 为了让人看清那句「已收到托盘」硬等 0.8 秒，结果读起来就是卡。
+       * 现在先收起、后说话——窗口消失是即时的，提示只在第一次（说明框）出现；
+       * 之后靠托盘图标本身 + 设置页里「点关闭时：最小化到托盘」这句交代。
        */
-      ElMessage.info({ message: '已收到托盘，程序还在后台跑（左键点托盘图标回来）', duration: 1600 })
-      await wait(800)
+      if (!trayHintShown()) await explainTrayOnce()
       return await hideToTray()
     }
     if (action === 'quit') return await quitApp()
