@@ -1,35 +1,48 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
-import { ElDatePicker, ElInput, ElMessage, ElMessageBox, ElOption, ElPagination, ElSelect } from 'element-plus'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import {
+  ElDatePicker,
+  ElDrawer,
+  ElInput,
+  ElMessage,
+  ElMessageBox,
+  ElOption,
+  ElPagination,
+  ElSelect,
+} from 'element-plus'
 import request from '../../api/request'
+import AuditEntryDetail from '../../components/admin/AuditEntryDetail.vue'
+import { eventBadgeClass, eventLabel, fmtAgo, fmtPath, fmtStamp, fmtTime, resultLabel } from '../../utils/auditFormat'
 
 /*
- * 管控日志（2026-11-02，变更-178）。
+ * 管控日志（2026-11-02 立，2026-12-09 重做版式，变更-296）。
  *
- * 使用方要求：「做一个管控，只有管理员能看到：注册时间、登录 IP、设备信息（风控）、
- * 每次上下线时间、做了哪些动作等等」，并选了「全按推荐」。
+ * 使用方最初的要求：「做一个管控，只有管理员能看到：注册时间、登录 IP、设备信息
+ * （风控）、每次上下线时间、做了哪些动作等等」。
  *
  * ## 这一页回答三个问题
  * ① 谁在什么时候登录过、从哪台设备来（风险：换设备、异地）
  * ② 谁也退出过（上下线时间）
  * ③ 谁做了什么写操作（做了什么、成功还是被拒）
  *
- * ## 两个设计决定
- * · **只读**：没有任何删除按钮。日志能删就等于没有；过期由后端每天自动清 365 天前的
- *   （《网络安全法》第 21 条要求网络日志留存不少于六个月，180 天不够，2026-11-02 上调）。
- * · **账号视图 / 日志视图** 分两片：先看"人"（最近登录、次数），再下钻到"这个人干了什么"。
- *
- * 视觉上沿用本仓的暖纸 + 发丝线卡片配方，不用彩色区分事件类型 —— 事件用文字徽章，
- * 彩色只在"写操作被拒"这一处（真正的异常信号）。
+ * ## 这一版为什么改（使用方原话：「这个界面重新设计，太难看了」）
+ * 旧版是「筛选框四个都拉成 130px 排一行 + 七列等宽表格」：框与框之间没有主次，
+ * 表格里时间/IP/设备三列全是灰字，眼睛落不下去。现在换成**流水 + 详情**：
+ *   · 上面一条紧凑的工具条（账号 / 事件 / 日期区间 / 关键字，都是一个高度），
+ *   · 左边一列流水，一行一件事（时间在最左、结果在最右），
+ *   · 点一行，右边摊开这一条的全部来路；窄屏（< 1280px）改成抽屉，不挤掉列表。
+ * 只读、365 天保留、账号/在线会话两片都原样保留 —— 改的是版式，不是口径。
  */
 const loading = ref(false)
 const errorMessage = ref('')
 
-const view = ref('timeline') // timeline | accounts
+const view = ref('timeline') // timeline | accounts | sessions
 const rows = ref([])
 const total = ref(0)
 const pageNum = ref(1)
 const pageSize = ref(50)
+
+const selected = ref(null)
 
 const accounts = ref([])
 const accountsLoading = ref(false)
@@ -43,29 +56,20 @@ const sessions = ref([])
 const sessionsLoading = ref(false)
 
 const activeSessions = computed(() => sessions.value.length)
+const activeAccounts = computed(() => accounts.value.length)
 
-/** 毫秒时间戳 → 本地「2026-12-09 15:30」。不能走 toISOString()：那是 UTC，
- *  会平白少 8 小时，管理员一对时间就以为设备是半夜登的。 */
-function fmtStamp(ms) {
-  if (!ms) return '—'
-  const d = new Date(Number(ms))
-  if (Number.isNaN(d.getTime())) return '—'
-  const p = (n) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+/* 详情面板只在宽屏占位；窄屏用抽屉，否则列表会被挤到只剩半截 */
+const isNarrow = ref(false)
+let narrowQuery = null
+const syncNarrow = (event) => {
+  isNarrow.value = event.matches
 }
-
-/** 「刚刚 / 12 分钟前 / 3 小时前 / 5 天前」：在线看的是"多久没动静"，精确到分钟没意义 */
-function fmtAgo(ms) {
-  if (!ms) return '—'
-  const diff = Date.now() - Number(ms)
-  if (!Number.isFinite(diff) || diff < 0) return '刚刚'
-  const min = Math.floor(diff / 60000)
-  if (min < 1) return '刚刚'
-  if (min < 60) return `${min} 分钟前`
-  const hour = Math.floor(min / 60)
-  if (hour < 24) return `${hour} 小时前`
-  return `${Math.floor(hour / 24)} 天前`
-}
+const drawerOpen = computed({
+  get: () => isNarrow.value && Boolean(selected.value),
+  set: (open) => {
+    if (!open) selected.value = null
+  },
+})
 
 async function fetchSessions() {
   sessionsLoading.value = true
@@ -83,6 +87,7 @@ async function fetchSessions() {
 
 function openSessions() {
   view.value = 'sessions'
+  selected.value = null
   fetchSessions()
 }
 
@@ -134,57 +139,14 @@ const eventOptions = ref([
   { value: 'locked_clicked', label: '点锁定功能' },
 ])
 
-const EVENT_LABEL = {
-  login: '登录',
-  logout: '退出',
-  register: '注册',
-  write_ok: '写操作',
-  write_denied: '写操作被拒',
-  locked_clicked: '点锁定功能',
-}
-
-/** 徽章配色：只有"被拒"用警示色，其余走中性 —— 满屏彩色等于没有重点 */
-function eventClass(event) {
-  if (event === 'write_denied') return 'audit__badge audit__badge--danger'
-  if (event === 'login') return 'audit__badge audit__badge--calm'
-  return 'audit__badge'
-}
-
-function eventLabel(event) {
-  return EVENT_LABEL[event] || event
-}
-
-/** 时间只显示到分钟：审计看的是"什么时候"，秒没有意义还占宽 */
-function fmtTime(value) {
-  if (!value) return '—'
-  return String(value).replace('T', ' ').slice(0, 16)
-}
-
-/** 设备：空就显示"—"（早期记录没有这一列，别让它看起来像坏了） */
-function fmtDevice(row) {
-  return row.device || ''
-}
-
-/** 把 /api/xxx/yyy 翻成人话一点；翻不出来就原样显示 */
-function fmtPath(path) {
-  if (!path) return ''
-  const map = [
-    ['/api/tank-level', '储罐液位'],
-    ['/api/attendance', '考勤'],
-    ['/api/material-master', '物料主数据'],
-    ['/api/movement', '领料 / 投料'],
-    ['/api/work-order', '工单'],
-    ['/api/equipment', '设备'],
-    ['/api/archive', '资料归档'],
-    ['/api/purchase', '采购'],
-    ['/api/user', '账号'],
-    ['/api/audit', '管控'],
-  ]
-  for (const [prefix, label] of map) {
-    if (path.startsWith(prefix)) return label + path.slice(prefix.length)
-  }
-  return path
-}
+/* 起止日期合成一个区间选择器：两个独立框既占地方，又容易只填一头 */
+const dateRange = computed({
+  get: () => (filters.value.from && filters.value.to ? [filters.value.from, filters.value.to] : null),
+  set: (value) => {
+    filters.value.from = value?.[0] || ''
+    filters.value.to = value?.[1] || ''
+  },
+})
 
 async function fetchPage() {
   loading.value = true
@@ -198,6 +160,8 @@ async function fetchPage() {
     const data = res.data?.data || {}
     rows.value = data.rows || []
     total.value = Number(data.total || 0)
+    // 翻页 / 换筛选之后，详情里那条可能已经不在这页了 —— 先放开，别指向一个看不见的条目
+    selected.value = null
   } catch (error) {
     rows.value = []
     total.value = 0
@@ -232,6 +196,12 @@ function resetFilters() {
   fetchPage()
 }
 
+function switchView(next) {
+  view.value = next
+  selected.value = null
+  if (next === 'accounts' && !accounts.value.length) fetchAccounts()
+}
+
 /** 从账号列表点进某个人的日志 */
 function drillInto(username) {
   filters.value.username = username
@@ -240,30 +210,41 @@ function drillInto(username) {
   fetchPage()
 }
 
-const activeAccounts = computed(() => accounts.value.length)
+function selectRow(row) {
+  selected.value = row
+}
 
 onMounted(async () => {
+  narrowQuery = window.matchMedia('(max-width: 1279px)')
+  isNarrow.value = narrowQuery.matches
+  narrowQuery.addEventListener('change', syncNarrow)
   // 在线会话也顺手拉一次：页签上要显示台数，等点进去才加载的话会先显示 0，
   // 看起来像"没有设备在线"。
   await Promise.all([fetchPage(), fetchAccounts(), fetchSessions()])
+})
+
+onBeforeUnmount(() => {
+  narrowQuery?.removeEventListener('change', syncNarrow)
 })
 </script>
 
 <template>
   <div class="audit flex h-full flex-col">
     <section class="flex min-h-0 flex-1 flex-col rounded-card border border-line bg-raised shadow-card">
-      <!-- 头部：标题 + 两片切换 -->
-      <div class="flex shrink-0 flex-wrap items-center gap-3 border-b border-line px-6 py-3">
+      <!-- 头部：标题 + 三片切换 -->
+      <div class="flex shrink-0 flex-wrap items-center gap-3 border-b border-line px-5 py-3">
         <h1 class="text-base font-semibold text-slate-900">管控日志</h1>
-        <p v-if="view !== 'sessions'" class="text-xs text-slate-500">只读 · 自动保留 365 天 · 只有管理员可见</p>
-        <p v-else class="text-xs text-slate-500">登录一次就不再过期；谁要收回权限，就在这里把设备下线</p>
+        <p class="text-xs text-slate-500">
+          <template v-if="view === 'sessions'">登录一次就不再过期；谁要收回权限，就在这里把设备下线</template>
+          <template v-else>只读 · 自动保留 365 天 · 只有管理员可见</template>
+        </p>
 
         <div class="ml-auto flex items-center gap-1 rounded-lg border border-line p-0.5">
           <button
             type="button"
             class="rounded-md px-3 py-1 text-xs transition focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-ink"
             :class="view === 'timeline' ? 'bg-brand text-on-brand' : 'text-slate-600 hover:bg-region'"
-            @click="view = 'timeline'"
+            @click="switchView('timeline')"
           >
             日志
           </button>
@@ -271,7 +252,7 @@ onMounted(async () => {
             type="button"
             class="rounded-md px-3 py-1 text-xs transition focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-ink"
             :class="view === 'accounts' ? 'bg-brand text-on-brand' : 'text-slate-600 hover:bg-region'"
-            @click="view = 'accounts'"
+            @click="switchView('accounts')"
           >
             账号（{{ activeAccounts }}）
           </button>
@@ -286,130 +267,182 @@ onMounted(async () => {
         </div>
       </div>
 
-      <!-- 筛选 -->
-      <div v-if="view === 'timeline'" class="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-6 py-3">
-        <el-input v-model="filters.username" placeholder="账号" clearable class="w-[130px]" @keyup.enter="applyFilters" />
-        <el-select v-model="filters.event" placeholder="事件" clearable class="w-[130px]">
+      <!-- 工具条：一个高度、有主次，不再四个框拉满整行 -->
+      <div
+        v-if="view === 'timeline'"
+        class="flex shrink-0 items-center gap-2 border-b border-line px-5 py-2"
+      >
+        <el-input
+          v-model="filters.username"
+          placeholder="账号"
+          clearable
+          class="!w-[118px]"
+          @keyup.enter="applyFilters"
+        />
+        <el-select v-model="filters.event" placeholder="事件" clearable class="!w-[112px]">
           <el-option v-for="opt in eventOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
         </el-select>
         <el-date-picker
-          v-model="filters.from"
-          type="date"
+          v-model="dateRange"
+          type="daterange"
           value-format="YYYY-MM-DD"
-          placeholder="从"
-          aria-label="起始日期"
+          start-placeholder="开始"
+          end-placeholder="结束"
+          aria-label="日期区间"
           :first-day-of-week="1"
-          class="!w-[140px]"
-        />
-        <el-date-picker
-          v-model="filters.to"
-          type="date"
-          value-format="YYYY-MM-DD"
-          placeholder="到"
-          aria-label="结束日期"
-          :first-day-of-week="1"
-          class="!w-[140px]"
+          unlink-panels
+          class="!w-[228px]"
         />
         <el-input
           v-model="filters.keyword"
-          placeholder="路径 / IP / 设备 关键字"
+          placeholder="路径 / IP / 设备"
           clearable
-          class="w-[210px]"
+          class="!w-[176px]"
           @keyup.enter="applyFilters"
         />
         <button
           type="button"
-          class="rounded-md border border-line px-3 py-1.5 text-xs text-slate-700 transition hover:bg-region focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-ink"
+          class="rounded-md bg-brand px-3 py-[5px] text-xs text-on-brand transition hover:bg-brand-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-ink"
           @click="applyFilters"
         >
           查询
         </button>
         <button
           type="button"
-          class="rounded-md px-3 py-1.5 text-xs text-slate-500 transition hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-ink"
+          class="rounded-md px-2 py-[5px] text-xs text-slate-500 transition hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-ink"
           @click="resetFilters"
         >
           重置
         </button>
-        <span class="ml-auto text-xs text-slate-500">共 {{ total }} 条</span>
+        <span class="ml-auto text-xs tabular-nums text-slate-500">共 {{ total }} 条</span>
       </div>
 
       <!-- 错误 -->
-      <div v-if="errorMessage" role="alert" class="mx-6 mt-4 rounded-md border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
+      <div
+        v-if="errorMessage"
+        role="alert"
+        class="mx-5 mt-3 rounded-md border border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-700"
+      >
         {{ errorMessage }}
       </div>
 
-      <!-- 日志视图 -->
-      <div v-if="view === 'timeline'" class="min-h-0 flex-1 overflow-auto">
-        <table class="audit__table">
-          <thead>
-            <tr>
-              <th class="w-[140px]">时间</th>
-              <th class="w-[120px]">账号</th>
-              <th class="w-[110px]">事件</th>
-              <th class="w-[120px]">IP</th>
-              <th class="w-[160px]">设备</th>
-              <th>动作 / 路径</th>
-              <th class="w-[90px]">结果</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="row in rows" :key="row.id">
-              <td class="tabular-nums text-slate-600">{{ fmtTime(row.createdAt) }}</td>
-              <td class="font-medium text-slate-800">{{ row.username || '—' }}</td>
-              <td>
-                <span :class="eventClass(row.event)">{{ eventLabel(row.event) }}</span>
-              </td>
-              <td class="tabular-nums text-slate-600">{{ row.ip || '—' }}</td>
-              <td class="text-slate-600">
-                <template v-if="fmtDevice(row)">{{ fmtDevice(row) }}</template>
-                <span v-else class="text-slate-500">—</span>
-              </td>
-              <td class="min-w-0">
-                <p class="truncate text-slate-800" :title="row.path">{{ fmtPath(row.path) }}</p>
-                <p v-if="row.target" class="truncate text-xs text-slate-500">{{ row.target }}</p>
-              </td>
-              <td>
-                <span class="text-xs" :class="row.result === 'denied' ? 'text-rose-600' : 'text-slate-500'">
-                  {{ row.result === 'denied' ? '被拒' : '成功' }}
+      <!-- 日志：流水 + 详情 -->
+      <div v-if="view === 'timeline'" class="flex min-h-0 flex-1">
+        <div class="flex min-w-0 flex-1 flex-col">
+          <div
+            class="sticky top-0 z-[1] flex shrink-0 items-center gap-3 border-b border-line bg-region/60 px-5 py-1.5 text-[11px] text-slate-500"
+          >
+            <span class="w-[104px] shrink-0">时间</span>
+            <span class="w-[72px] shrink-0">事件</span>
+            <span class="w-[88px] shrink-0">账号</span>
+            <span class="min-w-0 flex-1">动作 / 路径</span>
+            <span class="hidden w-[104px] shrink-0 xl:block">IP</span>
+            <span class="w-[36px] shrink-0 text-right">结果</span>
+          </div>
+
+          <div class="min-h-0 flex-1 overflow-auto">
+            <div
+              v-for="row in rows"
+              :key="row.id"
+              role="button"
+              tabindex="0"
+              class="flex cursor-pointer items-center gap-3 border-b border-line/60 px-5 py-2 text-[13px] transition focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-ink"
+              :class="
+                selected?.id === row.id
+                  ? 'bg-brand-50'
+                  : 'hover:bg-region/60'
+              "
+              @click="selectRow(row)"
+              @keydown.enter.prevent="selectRow(row)"
+              @keydown.space.prevent="selectRow(row)"
+            >
+              <span class="w-[104px] shrink-0 tabular-nums text-xs text-slate-500">
+                {{ fmtTime(row.createdAt) }}
+              </span>
+              <span class="w-[72px] shrink-0">
+                <span
+                  class="inline-flex items-center rounded-full border px-2 py-[1px] text-[11px]"
+                  :class="eventBadgeClass(row.event)"
+                >
+                  {{ eventLabel(row.event) }}
                 </span>
-              </td>
-            </tr>
-            <tr v-if="!loading && !rows.length">
-              <td colspan="7" class="px-4 py-10 text-center text-sm text-slate-500">
-                这段时间没有记录
-              </td>
-            </tr>
-          </tbody>
-        </table>
+              </span>
+              <span class="w-[88px] shrink-0 truncate font-medium text-slate-800">
+                {{ row.username || '—' }}
+              </span>
+              <span class="min-w-0 flex-1 truncate text-slate-700" :title="row.path">
+                {{ fmtPath(row.path) || '—' }}
+                <span v-if="row.target" class="text-slate-500">· {{ row.target }}</span>
+              </span>
+              <span class="hidden w-[104px] shrink-0 tabular-nums text-xs text-slate-500 xl:block">
+                {{ row.ip || '—' }}
+              </span>
+              <span
+                class="w-[36px] shrink-0 text-right text-xs"
+                :class="row.result === 'denied' ? 'text-rose-600' : 'text-slate-500'"
+              >
+                {{ resultLabel(row.result) }}
+              </span>
+            </div>
+
+            <div v-if="!loading && !rows.length" class="px-6 py-16 text-center">
+              <p class="text-sm text-slate-600">这段时间没有记录</p>
+              <p class="mt-1 text-xs text-slate-500">换个日期，或者把账号/关键字清掉再查一次</p>
+            </div>
+            <div v-else-if="loading && !rows.length" class="px-6 py-16 text-center text-sm text-slate-500">
+              正在读…
+            </div>
+          </div>
+
+          <div class="flex shrink-0 items-center justify-between gap-4 border-t border-line px-5 py-2">
+            <p class="truncate text-[11px] text-slate-500">
+              只记写操作与登录 / 退出；查询类请求不入库
+            </p>
+            <el-pagination
+              v-model:current-page="pageNum"
+              :page-size="pageSize"
+              :total="total"
+              layout="prev, pager, next"
+              background
+              small
+              @current-change="fetchPage"
+            />
+          </div>
+        </div>
+
+        <div class="hidden w-[300px] shrink-0 border-l border-line xl:block">
+          <AuditEntryDetail :entry="selected" @drill="drillInto" />
+        </div>
       </div>
 
-      <!-- 在线会话视图（变更-294） -->
+      <!-- 在线会话 -->
       <div v-else-if="view === 'sessions'" class="min-h-0 flex-1 overflow-auto">
-        <table class="audit__table">
+        <table class="w-full border-collapse text-[13px]">
           <thead>
             <tr>
-              <th class="w-[130px]">账号</th>
-              <th class="w-[110px]">姓名</th>
-              <th>设备</th>
-              <th class="w-[130px]">IP</th>
-              <th class="w-[140px]">登录时间</th>
-              <th class="w-[110px]">最后活跃</th>
-              <th class="w-[150px]">操作</th>
+              <th class="audit-th w-[130px]">账号</th>
+              <th class="audit-th w-[110px]">姓名</th>
+              <th class="audit-th">设备</th>
+              <th class="audit-th w-[130px]">IP</th>
+              <th class="audit-th w-[140px]">登录时间</th>
+              <th class="audit-th w-[110px]">最后活跃</th>
+              <th class="audit-th w-[150px]">操作</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="row in sessions" :key="row.sid">
-              <td class="font-medium text-slate-800">
+            <tr v-for="row in sessions" :key="row.sid" class="audit-tr">
+              <td class="audit-td font-medium text-slate-800">
                 {{ row.username }}
-                <span v-if="row.self" class="ml-1 rounded bg-region px-1.5 py-0.5 text-[11px] text-slate-600">本机</span>
+                <span v-if="row.self" class="ml-1 rounded bg-region px-1.5 py-0.5 text-[11px] text-slate-600">
+                  本机
+                </span>
               </td>
-              <td class="text-slate-600">{{ row.realName || '—' }}</td>
-              <td class="text-slate-600">{{ row.device || '未知设备' }}</td>
-              <td class="tabular-nums text-slate-600">{{ row.ip || '—' }}</td>
-              <td class="tabular-nums text-slate-600">{{ fmtStamp(row.loginAt) }}</td>
-              <td class="tabular-nums text-slate-600">{{ fmtAgo(row.lastActive) }}</td>
-              <td>
+              <td class="audit-td text-slate-600">{{ row.realName || '—' }}</td>
+              <td class="audit-td text-slate-600">{{ row.device || '未知设备' }}</td>
+              <td class="audit-td tabular-nums text-slate-600">{{ row.ip || '—' }}</td>
+              <td class="audit-td tabular-nums text-slate-600">{{ fmtStamp(row.loginAt) }}</td>
+              <td class="audit-td tabular-nums text-slate-600">{{ fmtAgo(row.lastActive) }}</td>
+              <td class="audit-td">
                 <button
                   v-if="!row.self"
                   type="button"
@@ -430,7 +463,7 @@ onMounted(async () => {
               </td>
             </tr>
             <tr v-if="!sessionsLoading && !sessions.length">
-              <td colspan="7" class="px-4 py-10 text-center text-sm text-slate-500">
+              <td colspan="7" class="px-4 py-14 text-center text-sm text-slate-500">
                 当前没有在线设备（都退出了，或者会话已被收回）
               </td>
             </tr>
@@ -438,37 +471,34 @@ onMounted(async () => {
         </table>
       </div>
 
-      <!-- 账号视图 -->
+      <!-- 账号 -->
       <div v-else class="min-h-0 flex-1 overflow-auto">
-        <table class="audit__table">
+        <table class="w-full border-collapse text-[13px]">
           <thead>
             <tr>
-              <th class="w-[130px]">账号</th>
-              <th class="w-[110px]">姓名</th>
-              <th class="w-[150px]">注册时间</th>
-              <th class="w-[80px]">登录次数</th>
-              <th class="w-[150px]">最近登录</th>
-              <th class="w-[130px]">最近 IP</th>
-              <th>最近设备</th>
-              <th class="w-[80px]">明细</th>
+              <th class="audit-th w-[130px]">账号</th>
+              <th class="audit-th w-[110px]">姓名</th>
+              <th class="audit-th w-[150px]">注册时间</th>
+              <th class="audit-th w-[80px] text-right">登录次数</th>
+              <th class="audit-th w-[150px]">最近登录</th>
+              <th class="audit-th w-[130px]">最近 IP</th>
+              <th class="audit-th">最近设备</th>
+              <th class="audit-th w-[80px]">明细</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="row in accounts" :key="row.id">
-              <td class="font-medium text-slate-800">{{ row.username }}</td>
-              <td class="text-slate-600">{{ row.realName || '—' }}</td>
-              <td class="tabular-nums text-slate-600">{{ fmtTime(row.registerTime) }}</td>
-              <td class="text-right tabular-nums text-slate-700">{{ row.loginCount ?? 0 }}</td>
-              <td class="tabular-nums text-slate-600">{{ fmtTime(row.lastLoginAt) }}</td>
-              <td class="tabular-nums text-slate-600">{{ row.lastLoginIp || '—' }}</td>
-              <td class="text-slate-600">
-                <template v-if="row.lastLoginDevice">{{ row.lastLoginDevice }}</template>
-                <span v-else class="text-slate-500">—</span>
-              </td>
-              <td>
+            <tr v-for="row in accounts" :key="row.id" class="audit-tr">
+              <td class="audit-td font-medium text-slate-800">{{ row.username }}</td>
+              <td class="audit-td text-slate-600">{{ row.realName || '—' }}</td>
+              <td class="audit-td tabular-nums text-slate-600">{{ fmtTime(row.registerTime) }}</td>
+              <td class="audit-td text-right tabular-nums text-slate-700">{{ row.loginCount ?? 0 }}</td>
+              <td class="audit-td tabular-nums text-slate-600">{{ fmtTime(row.lastLoginAt) }}</td>
+              <td class="audit-td tabular-nums text-slate-600">{{ row.lastLoginIp || '—' }}</td>
+              <td class="audit-td text-slate-600">{{ row.lastLoginDevice || '—' }}</td>
+              <td class="audit-td">
                 <button
                   type="button"
-                  class="rounded-md px-2 py-1 text-xs text-slate-600 underline decoration-dotted transition hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-ink"
+                  class="rounded-md px-2 py-1 text-xs text-brand-ink underline decoration-dotted transition hover:text-brand-deep focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-ink"
                   @click="drillInto(row.username)"
                 >
                   查看
@@ -476,78 +506,42 @@ onMounted(async () => {
               </td>
             </tr>
             <tr v-if="!accountsLoading && !accounts.length">
-              <td colspan="8" class="px-4 py-10 text-center text-sm text-slate-500">还没有账号</td>
+              <td colspan="8" class="px-4 py-14 text-center text-sm text-slate-500">还没有账号</td>
             </tr>
           </tbody>
         </table>
       </div>
-
-      <!-- 分页（只在日志视图） -->
-      <div v-if="view === 'timeline'" class="flex shrink-0 items-center justify-between border-t border-line px-6 py-3">
-        <p class="text-xs text-slate-500">只记写操作与登录/退出；查询类请求不入库（一天几万条，表会爆）</p>
-        <el-pagination
-          v-model:current-page="pageNum"
-          :page-size="pageSize"
-          :total="total"
-          layout="prev, pager, next"
-          background
-          @current-change="fetchPage"
-        />
-      </div>
     </section>
+
+    <!-- 窄屏：详情走抽屉，不把流水挤成一条缝 -->
+    <el-drawer v-model="drawerOpen" direction="rtl" size="340px" append-to-body :with-header="false">
+      <AuditEntryDetail :entry="selected" @drill="drillInto" />
+    </el-drawer>
   </div>
 </template>
 
 <style scoped>
-.audit__table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13px;
-}
-
-.audit__table th {
+.audit-th {
   position: sticky;
   top: 0;
   z-index: 1;
   padding: 8px 12px;
-  text-align: left;
-  font-weight: 500;
+  border-bottom: 1px solid theme('colors.line');
+  background-color: theme('colors.region');
   font-size: 12px;
-  color: #6b7280;
-  background-color: #f6f3ec;
-  border-bottom: 1px solid #e7e2d8;
+  font-weight: 500;
+  color: theme('colors.slate.500');
+  text-align: left;
   white-space: nowrap;
 }
 
-.audit__table td {
-  padding: 8px 12px;
-  border-bottom: 1px solid #f0ece3;
+.audit-td {
+  padding: 7px 12px;
+  border-bottom: 1px solid theme('colors.line');
   vertical-align: top;
 }
 
-.audit__table tbody tr:hover {
-  background-color: #faf8f3;
-}
-
-.audit__badge {
-  display: inline-block;
-  padding: 1px 7px;
-  border-radius: 999px;
-  border: 1px solid #e7e2d8;
-  font-size: 11px;
-  color: #4b5563;
-  white-space: nowrap;
-}
-
-.audit__badge--calm {
-  border-color: #d6e3d6;
-  background-color: #f2f7f2;
-  color: #2f5d3f;
-}
-
-.audit__badge--danger {
-  border-color: #f0c9c9;
-  background-color: #fdf2f2;
-  color: #a32424;
+.audit-tr:hover {
+  background-color: theme('colors.region');
 }
 </style>
