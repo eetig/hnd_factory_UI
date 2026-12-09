@@ -14,11 +14,15 @@ import { desktopAdapter } from './desktopHttp'
 const LOGIN_EXPIRED = /未登录|登录过期|登录已过期|请先登录|token\s*(失效|无效)|unauthorized|expired/i
 
 /** 清凭据并回登录页（带 expired=1，登录页可提示"登录已过期"） */
-function redirectToLogin() {
+function redirectToLogin(reason) {
   clearAuth()
   const current = router.currentRoute.value
   if (current?.path === '/login') return
-  router.replace({ path: '/login', query: { expired: '1', redirect: current?.fullPath || '' } })
+  const query = { expired: '1', redirect: current?.fullPath || '' }
+  // 变更-294：把服务端说过的原因带到登录页。「被管理员下线」和「自己过期了」
+  // 对使用方是两件事 —— 笼统说"登录已过期"，他又会去重启客户端找原因。
+  if (reason) query.reason = String(reason).slice(0, 40)
+  router.replace({ path: '/login', query })
 }
 
 const request = axios.create({
@@ -67,7 +71,7 @@ request.interceptors.response.use(
        * 现在统一在这里清凭据 + 回登录页，全站一个行为。
        */
       if (LOGIN_EXPIRED.test(message) || String(data.code) === '401') {
-        redirectToLogin()
+        redirectToLogin(message)
       }
 
       const error = new Error(message)
@@ -87,7 +91,7 @@ request.interceptors.response.use(
 
     // 401 / 未登录 / token 失效 → 清凭据并回登录页（与成功分支同一套判据）
     if (status === 401 || code === '401' || LOGIN_EXPIRED.test(message)) {
-      redirectToLogin()
+      redirectToLogin(message)
     }
     // 403：已登录但无权限 —— 保留登录态，由调用方提示错误即可
 

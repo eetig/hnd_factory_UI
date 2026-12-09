@@ -1,5 +1,5 @@
 <script setup>
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import request from '../api/request'
 import { saveAuth } from '../api/auth'
@@ -17,6 +17,13 @@ const errorMessage = ref('')
  * 不说明原因的话，人只看到"突然要重新登录"，会以为系统坏了。
  */
 const expiredHint = ref(route.query.expired === '1')
+// 变更-294：请求层会把服务端的原因一起带过来（例如「你已被管理员下线，请重新登录」）。
+// 有原因就照原话说，别一律说"过期" —— 那会让人以为是自己电脑的问题。
+const expiredReason = computed(() => {
+  const reason = route.query.reason
+  if (typeof reason === 'string' && reason.trim()) return reason.trim()
+  return '登录已过期，请重新登录'
+})
 
 async function handleLogin() {
   const account = username.value.trim()
@@ -127,7 +134,7 @@ async function handleLogin() {
             role="status"
             class="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800"
           >
-            登录已过期，请重新登录（长时间未操作，或账号在别处登录，都会这样）
+            {{ expiredReason }}
           </p>
 
           <p v-if="errorMessage" role="alert" class="text-sm text-rose-600">{{ errorMessage }}</p>

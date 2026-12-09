@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import { ElDatePicker, ElInput, ElOption, ElPagination, ElSelect } from 'element-plus'
+import { ElDatePicker, ElInput, ElMessage, ElMessageBox, ElOption, ElPagination, ElSelect } from 'element-plus'
 import request from '../../api/request'
 
 /*
@@ -33,6 +33,86 @@ const pageSize = ref(50)
 
 const accounts = ref([])
 const accountsLoading = ref(false)
+
+/*
+ * 在线会话（变更-294）。token 从 2026-12-09 起永不过期 —— 使用方要的是
+ * 「登录一次就一直能进」，像 B 站客户端那样。代价是没人会自然掉线，
+ * 所以这一片是配套的"收人"口子：管理员看到谁在哪台设备上，能单独踢一台。
+ */
+const sessions = ref([])
+const sessionsLoading = ref(false)
+
+const activeSessions = computed(() => sessions.value.length)
+
+/** 「刚刚 / 12 分钟前 / 3 小时前 / 5 天前」：在线看的是"多久没动静"，精确到分钟没意义 */
+function fmtAgo(ms) {
+  if (!ms) return '—'
+  const diff = Date.now() - Number(ms)
+  if (!Number.isFinite(diff) || diff < 0) return '刚刚'
+  const min = Math.floor(diff / 60000)
+  if (min < 1) return '刚刚'
+  if (min < 60) return `${min} 分钟前`
+  const hour = Math.floor(min / 60)
+  if (hour < 24) return `${hour} 小时前`
+  return `${Math.floor(hour / 24)} 天前`
+}
+
+async function fetchSessions() {
+  sessionsLoading.value = true
+  errorMessage.value = ''
+  try {
+    const res = await request.get('/api/online-session/list')
+    sessions.value = res.data?.data || []
+  } catch (error) {
+    sessions.value = []
+    errorMessage.value = error?.response?.data?.msg || error.message || '加载失败'
+  } finally {
+    sessionsLoading.value = false
+  }
+}
+
+function openSessions() {
+  view.value = 'sessions'
+  fetchSessions()
+}
+
+/** 下线一台设备 —— 二次确认，因为对方会立刻掉回登录页 */
+async function kickSession(row) {
+  try {
+    await ElMessageBox.confirm(
+      `${row.realName || row.username} 在「${row.device}」上会立刻掉回登录页，需要重新登录。`,
+      '下线这台设备？',
+      { confirmButtonText: '下线', cancelButtonText: '算了', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await request.post('/api/online-session/kick', { sid: row.sid })
+    ElMessage.success('已下线')
+    await fetchSessions()
+  } catch (error) {
+    ElMessage.error(error?.response?.data?.msg || '下线失败')
+  }
+}
+
+function kickAccount(row) {
+  ElMessageBox.confirm(
+    `会把 ${row.realName || row.username} 的这台设备一起下线。`,
+    `下线 ${row.username} 的全部设备？`,
+    { confirmButtonText: '全部下线', cancelButtonText: '算了', type: 'warning' },
+  )
+    .then(() => request.post('/api/online-session/kick-all', { userId: row.userId }))
+    .then((res) => {
+      const n = res.data?.data?.kicked ?? 0
+      ElMessage.success(n ? `已下线 ${n} 台` : '没有可下线的设备')
+      return fetchSessions()
+    })
+    .catch((error) => {
+      if (error === 'cancel' || error === 'close') return
+      ElMessage.error(error?.response?.data?.msg || '下线失败')
+    })
+}
 
 const filters = ref({ username: '', event: '', keyword: '', from: '', to: '' })
 const eventOptions = ref([
@@ -153,7 +233,9 @@ function drillInto(username) {
 const activeAccounts = computed(() => accounts.value.length)
 
 onMounted(async () => {
-  await Promise.all([fetchPage(), fetchAccounts()])
+  // 在线会话也顺手拉一次：页签上要显示台数，等点进去才加载的话会先显示 0，
+  // 看起来像"没有设备在线"。
+  await Promise.all([fetchPage(), fetchAccounts(), fetchSessions()])
 })
 </script>
 
@@ -163,7 +245,8 @@ onMounted(async () => {
       <!-- 头部：标题 + 两片切换 -->
       <div class="flex shrink-0 flex-wrap items-center gap-3 border-b border-line px-6 py-3">
         <h1 class="text-base font-semibold text-slate-900">管控日志</h1>
-        <p class="text-xs text-slate-500">只读 · 自动保留 365 天 · 只有管理员可见</p>
+        <p v-if="view !== 'sessions'" class="text-xs text-slate-500">只读 · 自动保留 365 天 · 只有管理员可见</p>
+        <p v-else class="text-xs text-slate-500">登录一次就不再过期；谁要收回权限，就在这里把设备下线</p>
 
         <div class="ml-auto flex items-center gap-1 rounded-lg border border-line p-0.5">
           <button
@@ -181,6 +264,14 @@ onMounted(async () => {
             @click="view = 'accounts'"
           >
             账号（{{ activeAccounts }}）
+          </button>
+          <button
+            type="button"
+            class="rounded-md px-3 py-1 text-xs transition focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-ink"
+            :class="view === 'sessions' ? 'bg-brand text-on-brand' : 'text-slate-600 hover:bg-region'"
+            @click="openSessions"
+          >
+            在线会话（{{ activeSessions }}）
           </button>
         </div>
       </div>
@@ -277,6 +368,60 @@ onMounted(async () => {
             <tr v-if="!loading && !rows.length">
               <td colspan="7" class="px-4 py-10 text-center text-sm text-slate-500">
                 这段时间没有记录
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- 在线会话视图（变更-294） -->
+      <div v-else-if="view === 'sessions'" class="min-h-0 flex-1 overflow-auto">
+        <table class="audit__table">
+          <thead>
+            <tr>
+              <th class="w-[130px]">账号</th>
+              <th class="w-[110px]">姓名</th>
+              <th>设备</th>
+              <th class="w-[130px]">IP</th>
+              <th class="w-[140px]">登录时间</th>
+              <th class="w-[110px]">最后活跃</th>
+              <th class="w-[150px]">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in sessions" :key="row.sid">
+              <td class="font-medium text-slate-800">
+                {{ row.username }}
+                <span v-if="row.self" class="ml-1 rounded bg-region px-1.5 py-0.5 text-[11px] text-slate-600">本机</span>
+              </td>
+              <td class="text-slate-600">{{ row.realName || '—' }}</td>
+              <td class="text-slate-600">{{ row.device || '未知设备' }}</td>
+              <td class="tabular-nums text-slate-600">{{ row.ip || '—' }}</td>
+              <td class="tabular-nums text-slate-600">{{ row.loginAt ? fmtTime(new Date(row.loginAt).toISOString()) : '—' }}</td>
+              <td class="tabular-nums text-slate-600">{{ fmtAgo(row.lastActive) }}</td>
+              <td>
+                <button
+                  v-if="!row.self"
+                  type="button"
+                  class="mr-3 rounded-md px-2 py-1 text-xs text-rose-600 underline decoration-dotted transition hover:text-rose-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-ink"
+                  @click="kickSession(row)"
+                >
+                  下线
+                </button>
+                <button
+                  v-if="!row.self"
+                  type="button"
+                  class="rounded-md px-2 py-1 text-xs text-slate-600 underline decoration-dotted transition hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-ink"
+                  @click="kickAccount(row)"
+                >
+                  全部下线
+                </button>
+                <span v-if="row.self" class="text-xs text-slate-500">就是这台</span>
+              </td>
+            </tr>
+            <tr v-if="!sessionsLoading && !sessions.length">
+              <td colspan="7" class="px-4 py-10 text-center text-sm text-slate-500">
+                当前没有在线设备（都退出了，或者会话已被收回）
               </td>
             </tr>
           </tbody>
