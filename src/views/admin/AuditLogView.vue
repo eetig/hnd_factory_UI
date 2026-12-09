@@ -44,6 +44,16 @@ const sessionsLoading = ref(false)
 
 const activeSessions = computed(() => sessions.value.length)
 
+/** 毫秒时间戳 → 本地「2026-12-09 15:30」。不能走 toISOString()：那是 UTC，
+ *  会平白少 8 小时，管理员一对时间就以为设备是半夜登的。 */
+function fmtStamp(ms) {
+  if (!ms) return '—'
+  const d = new Date(Number(ms))
+  if (Number.isNaN(d.getTime())) return '—'
+  const p = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+
 /** 「刚刚 / 12 分钟前 / 3 小时前 / 5 天前」：在线看的是"多久没动静"，精确到分钟没意义 */
 function fmtAgo(ms) {
   if (!ms) return '—'
@@ -397,7 +407,7 @@ onMounted(async () => {
               <td class="text-slate-600">{{ row.realName || '—' }}</td>
               <td class="text-slate-600">{{ row.device || '未知设备' }}</td>
               <td class="tabular-nums text-slate-600">{{ row.ip || '—' }}</td>
-              <td class="tabular-nums text-slate-600">{{ row.loginAt ? fmtTime(new Date(row.loginAt).toISOString()) : '—' }}</td>
+              <td class="tabular-nums text-slate-600">{{ fmtStamp(row.loginAt) }}</td>
               <td class="tabular-nums text-slate-600">{{ fmtAgo(row.lastActive) }}</td>
               <td>
                 <button
