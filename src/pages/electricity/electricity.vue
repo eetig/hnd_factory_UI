@@ -446,22 +446,60 @@ async function buildCardImage(kind) {
 const MENU_WIDTH = 152
 const MENU_HEIGHT = 98
 
+/** 长按自己计时，不用 @longpress（2026-12-10 真机反馈：只震了一下、没出菜单）
+ * 为什么不用 @longpress：它是框架合成的事件，卡外面还套着一层横向滑动容器，
+ * 真机上它可能被滑动/选中手势吃掉，于是「按住了但什么都没发生」。
+ * 自己按下计时、手指一挪就取消，既稳，又能顺手拿到手指坐标。 */
+const LONG_PRESS_MS = 380
+const PRESS_SLOP = 10
+
 const cardMenu = ref({ visible: false, kind: 'actual', left: 0, top: 0, above: true, arrowX: MENU_WIDTH / 2 })
 let pressPoint = { x: 0, y: 0 }
+let pressOrigin = null
+let pressTimer = null
 let menuOpenedAt = 0
 
-/** 长按事件只告诉你「按住了」，没有坐标；先记下按下的那一点，气泡才知道该从哪儿冒 */
-function rememberPress(event) {
+function clearPressTimer() {
+  if (pressTimer) {
+    clearTimeout(pressTimer)
+    pressTimer = null
+  }
+}
+
+/** 手指按下的那一点：记下来，气泡才知道该从哪儿冒出来 */
+function onCardPressStart(kind, event) {
   const touch = event?.touches?.[0] || event?.changedTouches?.[0]
   if (!touch) return
   const x = Number(touch.clientX ?? touch.pageX ?? 0)
   const y = Number(touch.clientY ?? touch.pageY ?? 0)
-  if (x || y) pressPoint = { x, y }
+  pressPoint = { x, y }
+  pressOrigin = { x, y }
+  clearPressTimer()
+  pressTimer = setTimeout(() => {
+    pressTimer = null
+    openCardSheet(kind)
+  }, LONG_PRESS_MS)
+}
+
+/** 手指挪超过 10px 就算滑动，不是长按 —— 别让人滑页面时突然冒出菜单 */
+function onCardPressMove(event) {
+  if (!pressTimer || !pressOrigin) return
+  const touch = event?.touches?.[0]
+  if (!touch) return
+  const x = Number(touch.clientX ?? touch.pageX ?? 0)
+  const y = Number(touch.clientY ?? touch.pageY ?? 0)
+  if (Math.abs(x - pressOrigin.x) > PRESS_SLOP || Math.abs(y - pressOrigin.y) > PRESS_SLOP) clearPressTimer()
+}
+
+function onCardPressEnd() {
+  clearPressTimer()
 }
 
 function openCardSheet(kind) {
   const ready = kind === 'estimate' ? Boolean(bill.value) : Boolean(actual.value)
   if (!ready) return
+  // 两条触发线（自己计时 + 框架 longpress）可能前后脚都到，第二次只当补一次位置
+  const repeat = cardMenu.value.visible && Date.now() - menuOpenedAt < 400
   const info = uni.getSystemInfoSync() || {}
   const vw = Number(info.windowWidth) || 375
   const vh = Number(info.windowHeight) || 640
@@ -470,22 +508,24 @@ function openCardSheet(kind) {
   // 上面放不下就翻到下面；左右贴边就把气泡整体往里推，箭头仍指着按住的那一点
   const above = py - MENU_HEIGHT - 24 > 56
   const left = Math.min(Math.max(px - MENU_WIDTH / 2, 12), Math.max(12, vw - MENU_WIDTH - 12))
+  const wanted = above ? py - MENU_HEIGHT - 14 : py + 16
+  // 兜底：不管坐标算出什么，都夹在屏幕里，宁可离手指远一点也不能跑出去
+  const top = Math.min(Math.max(wanted, 60), Math.max(60, vh - MENU_HEIGHT - 20))
   cardMenu.value = {
     visible: true,
     kind,
     left,
-    top: above ? py - MENU_HEIGHT - 14 : py + 16,
+    top,
     above,
     arrowX: Math.min(Math.max(px - left, 18), MENU_WIDTH - 18),
   }
   menuOpenedAt = Date.now()
-  // #ifdef APP-PLUS
+  if (repeat) return
   try {
     uni.vibrateShort({ type: 'light' })
   } catch {
     /* 老机器没这段震动，不影响菜单出来 */
   }
-  // #endif
 }
 
 function closeCardMenu() {
@@ -957,7 +997,9 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
 
       <!-- ============ 预提单 ============ -->
       <view v-else-if="view === 'bill' && bill" class="el-body">
-        <view class="el-hero el-hero--bill" @touchstart="rememberPress" @longpress="openCardSheet('estimate')">
+        <view class="el-hero el-hero--bill" @touchstart="onCardPressStart('estimate', $event)"
+          @touchmove="onCardPressMove" @touchend="onCardPressEnd" @touchcancel="onCardPressEnd"
+          @longpress="openCardSheet('estimate')">
           <text class="el-hero-label">
             {{ showMoney ? '建议预提（走 OA 的数）' : '预估总电量' }}
           </text>
@@ -1060,7 +1102,9 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
           所以这里只让人填两个数（总额、电量选填），分账结果当场给出来，
           不用先保存再回去看自己算得对不对。
         -->
-        <view v-if="showMoney" class="el-card" @touchstart="rememberPress" @longpress="openCardSheet('actual')">
+        <view v-if="showMoney" class="el-card" @touchstart="onCardPressStart('actual', $event)"
+          @touchmove="onCardPressMove" @touchend="onCardPressEnd" @touchcancel="onCardPressEnd"
+          @longpress="openCardSheet('actual')">
           <view class="el-card-head">
             <view class="el-card-title">国网实际电费</view>
           </view>
@@ -1174,7 +1218,7 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
     长按气泡（2026-12-10）：白色小卡片贴着按住的位置冒出来，箭头指着卡片。
     点气泡外面任意地方、或者按返回键都关掉；只做两件事，不塞第三项。
   -->
-  <view v-if="cardMenu.visible" class="el-menu-mask" @tap="onMenuMaskTap" @touchmove.stop.prevent="noop">
+  <view v-if="cardMenu.visible" class="el-menu-mask" @tap="onMenuMaskTap" @touchmove.stop="noop">
     <view
       class="el-menu"
       :class="{ 'el-menu--below': !cardMenu.above }"
@@ -2155,6 +2199,13 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
   bottom: 0;
   z-index: 900;
   background: transparent;
+}
+
+/* 两张卡都关掉文字选中：安卓长按文字会先弹系统选中并震一下，和我们的气泡抢手势 */
+.el-hero,
+.el-card {
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .el-menu {
