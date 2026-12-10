@@ -132,10 +132,10 @@ export async function renderElectricityCard({ instance, model }) {
 
   await new Promise((resolve) => ctx.draw(false, resolve))
 
-  return exportCanvas()
+  return exportCanvas(instance)
 }
 
-function exportCanvas() {
+function exportCanvas(instance) {
   return new Promise((resolve, reject) => {
     uni.canvasToTempFilePath(
       {
@@ -151,7 +151,7 @@ function exportCanvas() {
         success: (res) => resolve(res.tempFilePath || ''),
         fail: reject,
       },
-      undefined,
+      instance,
     )
   })
 }
