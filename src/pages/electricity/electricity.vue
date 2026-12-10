@@ -15,7 +15,7 @@ import {
   SHARE_CARD_CANVAS_ID,
   SHARE_CARD_HEIGHT,
   SHARE_CARD_WIDTH,
-  renderElectricityCard,
+  renderShareCard,
 } from '../../utils/electricityShareCard'
 
 /*
@@ -346,10 +346,11 @@ async function saveActual() {
 }
 
 /* ========================================================================
- * 分享卡（2026-12-10）：长按这张卡存图，或者丢给系统分享面板
+ * 分享卡（2026-12-10）：长按卡片存图，或者丢给系统分享面板
  * 为什么走系统分享而不是直连微信：本仓没有配微信开放平台（sdkConfigs 为空），
  * 直连要 AppID + 签名对齐 + 云打包带 SDK，一步不对就是点了没反应；
  * 系统面板零配置，微信和企业微信都能从里面选。
+ * 两张卡共用一套画法：预提单给「总额 + 四组分摊」，实际电费给「总额 + 四组」。
  * ====================================================================== */
 
 const instance = getCurrentInstance()?.proxy
@@ -359,8 +360,14 @@ function pad2(value) {
   return String(value).padStart(2, '0')
 }
 
-/** 图上的每一行文案先在这里排好，画布只负责落笔（数字格式与屏幕同源） */
-function buildCardModel() {
+/** 页脚统一口径：出处 + 导出时间，别人拿到图知道是哪套系统什么时候导的 */
+function exportStamp() {
+  const now = new Date()
+  return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())} ${pad2(now.getHours())}:${pad2(now.getMinutes())}`
+}
+
+/** 国网实际电费：组 / 比例 / 实际元 */
+function buildActualCardModel() {
   const data = actual.value
   if (!data) return null
   // 没有四组明细的月份画出来是一张空表，宁可提示也不发出去
@@ -368,50 +375,89 @@ function buildCardModel() {
   const meta = []
   if (data.unitPrice) meta.push(`单价 ${data.unitPrice} 元/度`)
   if (data.totalKwh) meta.push(`${fmt(data.totalKwh)} 度`)
-  const now = new Date()
-  const stamp = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())} ${pad2(now.getHours())}:${pad2(now.getMinutes())}`
   return {
     title: '国网实际电费',
-    amountText: fmt2(data.totalAmount),
     monthText: `${data.month} 国网账单`,
+    amountText: fmt2(data.totalAmount),
+    amountUnit: '元',
     metaText: meta.join(' · '),
-    rows: (data.shares || []).map((row) => ({
-      name: row.section,
-      pctText: `${Math.round(Number(row.ratio || 0) * 100)}%`,
-      moneyText: `${fmt2(row.actualAmount)} 元`,
-    })),
-    sumText: `${fmt2(data.shareTotal)} 元`,
-    footerText: `HND 生产助手 · 导出 ${stamp}`,
+    columns: [
+      { label: '组', role: 'name' },
+      { label: '比例', role: 'num' },
+      { label: '实际', role: 'money' },
+    ],
+    rows: (data.shares || []).map((row) => [
+      row.section,
+      `${Math.round(Number(row.ratio || 0) * 100)}%`,
+      `${fmt2(row.actualAmount)} 元`,
+    ]),
+    sum: ['合计', '', `${fmt2(data.shareTotal)} 元`],
+    footerText: `HND 生产助手 · 导出 ${exportStamp()}`,
   }
 }
 
-async function buildCardImage() {
-  const model = buildCardModel()
-  if (!model) throw new Error('这个月还没有实际电费，先录一次再存图')
-  const path = await renderElectricityCard({ instance, model })
+/**
+ * 电费预提：只给结论（总额 + 四组分摊），不带区间、算法链、单价。
+ * 发给车间和财务的是「这个月预提多少、四组各多少」，算法在系统里能查。
+ */
+function buildEstimateCardModel() {
+  const data = bill.value
+  if (!data) return null
+  if (!(data.shares || []).length) return null
+  return {
+    title: '电费预提',
+    monthText: `${month.value} 预提单`,
+    amountText: fmt(data.advanceTotal),
+    amountUnit: '元',
+    metaText: `预估电量 ${fmt(data.estimateKwh)} 度`,
+    columns: [
+      { label: '组', role: 'name' },
+      { label: '电量', role: 'num' },
+      { label: '比例', role: 'num' },
+      { label: '金额', role: 'money' },
+    ],
+    rows: (data.shares || []).map((row) => [
+      row.section,
+      `${fmt(row.estimateKwh)} 度`,
+      `${Math.round(groupRatio(row))}%`,
+      `${fmt(row.amount)} 元`,
+    ]),
+    // 合计只给金额：四组电量是各自口径，和「预估电量」本来就差几度的取整误差，放出来只会招问题
+    sum: ['合计', '', '', `${fmt(data.advanceTotal)} 元`],
+    footerText: `HND 生产助手 · 导出 ${exportStamp()}`,
+  }
+}
+
+async function buildCardImage(kind) {
+  const model = kind === 'estimate' ? buildEstimateCardModel() : buildActualCardModel()
+  if (!model) {
+    throw new Error(kind === 'estimate' ? '这个月还没有预提单，先补抄表' : '这个月还没有实际电费，先录一次再存图')
+  }
+  const path = await renderShareCard({ instance, model })
   if (!path) throw new Error('图片没生成出来，再点一次')
   return path
 }
 
-/** 长按卡片弹菜单；两个月度入口（长按、右上角图标）共用这一套 */
-function openCardSheet() {
-  if (!actual.value) return
+/** 长按卡片弹菜单；长按、右上角图标共用这一套 */
+function openCardSheet(kind) {
+  const ready = kind === 'estimate' ? Boolean(bill.value) : Boolean(actual.value)
+  if (!ready) return
   uni.showActionSheet({
     itemList: ['保存图片到相册', '分享给好友'],
     success: ({ tapIndex }) => {
-      if (tapIndex === 0) saveCardImage()
-      else shareCardImage()
+      if (tapIndex === 0) saveCardImage(kind)
+      else shareCardImage(kind)
     },
   })
 }
 
-async function saveCardImage() {
+async function saveCardImage(kind = 'actual') {
   if (cardBusy.value) return
   cardBusy.value = true
   uni.showLoading({ title: '正在生成图片…', mask: true })
   let path = ''
   try {
-    path = await buildCardImage()
+    path = await buildCardImage(kind)
   } catch (e) {
     uni.hideLoading()
     cardBusy.value = false
@@ -427,21 +473,21 @@ async function saveCardImage() {
     // 用户要的是把图发出去，卡在权限上没意义：直接换分享，别让他去翻设置
     if (isAlbumPermissionError(e)) {
       uni.showToast({ title: '相册权限没开，改用系统分享', icon: 'none' })
-      sharePath(path)
+      sharePath(path, kind)
       return
     }
     uni.showToast({ title: '没存进相册，再点一次', icon: 'none' })
   }
 }
 
-async function shareCardImage() {
+async function shareCardImage(kind = 'actual') {
   if (cardBusy.value) return
   cardBusy.value = true
   uni.showLoading({ title: '正在生成图片…', mask: true })
   try {
-    const path = await buildCardImage()
+    const path = await buildCardImage(kind)
     uni.hideLoading()
-    sharePath(path)
+    sharePath(path, kind)
   } catch (e) {
     uni.hideLoading()
     uni.showToast({ title: e?.message || '图片没生成出来，再点一次', icon: 'none' })
@@ -450,12 +496,13 @@ async function shareCardImage() {
   }
 }
 
-function sharePath(path) {
+function sharePath(path, kind = 'actual') {
+  const summary = kind === 'estimate' ? `${month.value} 电费预提` : `${month.value} 国网实际电费`
   // #ifdef APP-PLUS
   uni.shareWithSystem({
     type: 'image',
     imageUrl: path,
-    summary: `${month.value} 国网实际电费`,
+    summary,
     fail: () => fallbackToAlbum(path),
   })
   // #endif
@@ -846,7 +893,10 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
 
       <!-- ============ 预提单 ============ -->
       <view v-else-if="view === 'bill' && bill" class="el-body">
-        <view class="el-hero el-hero--bill">
+        <view class="el-hero el-hero--bill" @longpress="openCardSheet('estimate')">
+          <view v-if="showMoney" class="el-hero-share" hover-class="el-tap" @tap.stop="saveCardImage('estimate')">
+            <wd-icon name="picture" size="15px" />
+          </view>
           <text class="el-hero-label">
             {{ showMoney ? '建议预提（走 OA 的数）' : '预估总电量' }}
           </text>
@@ -857,6 +907,7 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
           <view class="el-hero-sub">
             区间 {{ bill.from }} → {{ bill.to }}<text v-if="bill.headDays > 0 || bill.tailDays > 0">（含<text v-if="bill.headDays > 0">月初补 {{ bill.headDays }} 天</text><text v-if="bill.headDays > 0 && bill.tailDays > 0">、</text><text v-if="bill.tailDays > 0">月末补 {{ bill.tailDays }} 天</text>）</text>
           </view>
+          <view v-if="showMoney" class="el-hero-hint">长按可存成图片发给车间或财务</view>
         </view>
 
         <view class="el-card">
@@ -948,14 +999,14 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
           所以这里只让人填两个数（总额、电量选填），分账结果当场给出来，
           不用先保存再回去看自己算得对不对。
         -->
-        <view v-if="showMoney" class="el-card" @longpress="openCardSheet">
+        <view v-if="showMoney" class="el-card" @longpress="openCardSheet('actual')">
           <view class="el-card-head">
             <view class="el-card-title">国网实际电费</view>
             <view
               v-if="actual"
               class="el-actual-share"
               hover-class="el-tap"
-              @tap.stop="saveCardImage"
+              @tap.stop="saveCardImage('actual')"
             >
               <wd-icon name="picture" size="15px" />
             </view>
@@ -1355,6 +1406,32 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
 
 .el-hero--bill {
   border-color: var(--ui-accent);
+  /* 右上角那颗存图图标要贴在这块卡上 */
+  position: relative;
+}
+
+.el-hero-share {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: var(--ui-raise-2);
+  color: var(--ui-text-2);
+}
+
+.el-hero-share:active {
+  opacity: 0.6;
+}
+
+.el-hero-hint {
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--ui-text-3);
 }
 
 .el-hero-label {

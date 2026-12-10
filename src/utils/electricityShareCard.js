@@ -1,16 +1,16 @@
 /**
- * 「国网实际电费」分享卡：把这张卡画成一张图，存相册或者交给系统分享。
+ * 电费分享卡：把「预提单」和「国网实际电费」这两张卡画成图，存相册或交给系统分享。
  *
  * <p>为什么用画布而不是截屏：App 里没有可靠的「按节点截屏」能力，而画布是 uni
  * 三端都实现了的那套接口（旧版 createCanvasContext / canvasToTempFilePath），
  * 与拍照水印走同一条路，现场机器的兼容性已经被验证过。
  *
- * <p>为什么画布尺寸是固定的：uni 的 canvas 像素尺寸在挂载那一刻就定了，之后改
- * style 只改 CSS 盒子、拿到的还是原来那块 backing store。所以这里把画布固定成
- * 卡片尺寸（750 × 660），换月/换金额只改画的内容，不改画布大小。
+ * <p>为什么画布尺寸固定：uni 的 canvas 像素尺寸在挂载那一刻就定了，之后改 style
+ * 只改 CSS 盒子、拿到的还是原来那块 backing store。所以画布固定成卡片尺寸
+ * （750 × 824，最多四组），换月、换卡只改画的内容。
  *
- * <p>为什么文字和金额由调用方传进来：数字格式必须和屏幕上完全一致（同一套
- * fmt / fmt2），否则别人拿着图对照手机，同一个金额会出现两种写法。
+ * <p>为什么文案由调用方传进来：数字格式必须和屏幕上完全一致（同一套 fmt / fmt2），
+ * 否则别人拿着图对照手机，同一个金额会出现两种写法。
  */
 
 /** 画布 id：页面里那枚隐藏 canvas 要和它一致 */
@@ -22,7 +22,7 @@ export const SHARE_CARD_HEIGHT = 824
 
 const JPEG_QUALITY = 0.92
 
-/** 卡片纸面：浅灰底 + 白色圆角卡，和页面上那张卡的观感一致 */
+/** 卡片纸面：浅灰底 + 白色圆角卡，和页面上那几张卡的观感一致 */
 const BG = '#F2F3F5'
 const PAPER = '#FFFFFF'
 const INK = '#16181D'
@@ -33,19 +33,36 @@ const RULE = '#E6E8EC'
 const CARD = { x: 20, y: 20, w: 710, h: 784, radius: 32, pad: 48 }
 const LEFT = CARD.x + CARD.pad
 const RIGHT = CARD.x + CARD.w - CARD.pad
-const PCT_RIGHT = 474
+
+/**
+ * 数值列右边缘（px）。三列是「组 / 比例 / 金额」，四列是「组 / 度 / 比例 / 金额」，
+ * 第一列永远左对齐、从 LEFT 起。
+ */
+const COLUMN_EDGES = {
+  3: [474, RIGHT],
+  4: [396, 500, RIGHT],
+}
 
 /**
  * 画一张卡并导出成临时图片路径。
  *
  * @param {object} options
- * @param {object} options.instance 页面/组件实例（uni 的 canvas API 在组件里要传 this）
+ * @param {object} options.instance 页面实例（uni 的 canvas API 在组件/页面里要传它）
  * @param {object} options.model 已经格式化好的文案：
- *   { title, amountText, monthText, metaText, rows: [{ name, pctText, moneyText }], sumText, footerText }
+ *   {
+ *     title, monthText, amountText, amountUnit, metaText,
+ *     columns: [{ label, role }],   // role: name | num | money；3 或 4 列
+ *     rows: [[cell, cell, ...]],    // 与 columns 等长，最多 4 行
+ *     sum: [cell, ...],             // 合计行，空串表示该格不画
+ *     footerText
+ *   }
  * @returns {Promise<string>} 临时文件路径
  */
-export async function renderElectricityCard({ instance, model }) {
+export async function renderShareCard({ instance, model }) {
   const ctx = uni.createCanvasContext(SHARE_CARD_CANVAS_ID, instance)
+  const edges = COLUMN_EDGES[model.columns.length]
+  if (!edges) throw new Error('这张卡最多四列')
+  if (model.rows.length > 4) throw new Error('这张卡最多四行')
 
   // 背景与卡面
   ctx.setFillStyle(BG)
@@ -63,16 +80,16 @@ export async function renderElectricityCard({ instance, model }) {
   ctx.setFillStyle(INK_2)
   ctx.fillText(model.monthText, LEFT, 140)
 
-  // 总额：整张图的唯一焦点
+  // 主角：整张图的唯一焦点
   setFont(ctx, 76, true)
   ctx.setFillStyle(INK)
   ctx.fillText(model.amountText, LEFT, 236)
   const amountWidth = measure(ctx, model.amountText, 76, true)
   setFont(ctx, 28, false)
   ctx.setFillStyle(INK_2)
-  ctx.fillText('元', LEFT + amountWidth + 10, 236)
+  ctx.fillText(model.amountUnit, LEFT + amountWidth + 10, 236)
 
-  // 单价 / 电量（没有就整行不画，不留空）
+  // 一行补充（单价 / 预估电量）。没有就整行不画，不留空
   if (model.metaText) {
     setFont(ctx, 22, false)
     ctx.setFillStyle(INK_2)
@@ -83,34 +100,24 @@ export async function renderElectricityCard({ instance, model }) {
   const headY = 332
   setFont(ctx, 20, false)
   ctx.setFillStyle(INK_3)
-  ctx.fillText('组', LEFT, headY)
-  ctx.setTextAlign('right')
-  ctx.fillText('比例', PCT_RIGHT, headY)
-  ctx.fillText('实际', RIGHT, headY)
-  ctx.setTextAlign('left')
+  model.columns.forEach((column, index) => {
+    if (index === 0) {
+      ctx.fillText(column.label, LEFT, headY)
+      return
+    }
+    setAlign(ctx, 'right')
+    ctx.fillText(column.label, edges[index - 1], headY)
+  })
+  setAlign(ctx, 'left')
 
-  // 四组：一行组名、一行比例、一行金额；虚线分隔与页面一致
+  // 明细：每行一条虚线，最后一行下面用实线与合计分开
   let y = 382
   for (const row of model.rows) {
-    setFont(ctx, 28, false)
-    ctx.setFillStyle(INK)
-    ctx.fillText(row.name, LEFT, y)
-
-    setFont(ctx, 26, false)
-    ctx.setFillStyle(INK_2)
-    ctx.setTextAlign('right')
-    ctx.fillText(row.pctText, PCT_RIGHT, y)
-
-    setFont(ctx, 30, true)
-    ctx.setFillStyle(INK)
-    ctx.fillText(row.moneyText, RIGHT, y)
-    ctx.setTextAlign('left')
-
+    drawRow(ctx, row, model.columns, edges, y)
     dashedLine(ctx, LEFT, y + 20, RIGHT)
     y += 70
   }
 
-  // 合计：实线压在上面，和明细分开
   ctx.setStrokeStyle(RULE)
   ctx.setLineWidth(1)
   ctx.beginPath()
@@ -118,14 +125,9 @@ export async function renderElectricityCard({ instance, model }) {
   ctx.lineTo(RIGHT, y - 24)
   ctx.stroke()
 
-  setFont(ctx, 30, true)
-  ctx.setFillStyle(INK)
-  ctx.fillText('合计', LEFT, y + 26)
-  ctx.setTextAlign('right')
-  ctx.fillText(model.sumText, RIGHT, y + 26)
-  ctx.setTextAlign('left')
+  drawRow(ctx, model.sum, model.columns, edges, y + 26)
 
-  // 页脚：来源 + 月份 + 导出时间。图会转出去，这三样是别人对账的锚
+  // 页脚：图会转出去，这行是它的出处
   setFont(ctx, 20, false)
   ctx.setFillStyle(INK_3)
   ctx.fillText(model.footerText, LEFT, CARD.y + CARD.h - 48)
@@ -133,6 +135,25 @@ export async function renderElectricityCard({ instance, model }) {
   await new Promise((resolve) => ctx.draw(false, resolve))
 
   return exportCanvas(instance)
+}
+
+function drawRow(ctx, cells, columns, edges, baseline) {
+  cells.forEach((cell, index) => {
+    if (cell === undefined || cell === null || cell === '') return
+    const role = columns[index]?.role || 'num'
+    if (role === 'name') {
+      setFont(ctx, 28, false)
+      ctx.setFillStyle(INK)
+      setAlign(ctx, 'left')
+      ctx.fillText(cell, LEFT, baseline)
+      return
+    }
+    setFont(ctx, role === 'money' ? 30 : 26, role === 'money')
+    ctx.setFillStyle(role === 'money' ? INK : INK_2)
+    setAlign(ctx, 'right')
+    ctx.fillText(cell, edges[index - 1], baseline)
+  })
+  setAlign(ctx, 'left')
 }
 
 function exportCanvas(instance) {
@@ -154,6 +175,12 @@ function exportCanvas(instance) {
       instance,
     )
   })
+}
+
+function setAlign(ctx, align) {
+  // 旧版 uni 只保证 setTextAlign，个别私有实现在 ctx.textAlign 上，两个都试
+  if (typeof ctx.setTextAlign === 'function') ctx.setTextAlign(align)
+  else ctx.textAlign = align
 }
 
 function setFont(ctx, size, bold) {
