@@ -458,6 +458,7 @@ let pressPoint = { x: 0, y: 0 }
 let pressOrigin = null
 let pressTimer = null
 let menuOpenedAt = 0
+let maskArmed = false
 
 function clearPressTimer() {
   if (pressTimer) {
@@ -520,6 +521,7 @@ function openCardSheet(kind) {
     arrowX: Math.min(Math.max(px - left, 18), MENU_WIDTH - 18),
   }
   menuOpenedAt = Date.now()
+  maskArmed = false
   if (repeat) return
   try {
     uni.vibrateShort({ type: 'light' })
@@ -534,9 +536,17 @@ function closeCardMenu() {
 }
 
 function onMenuMaskTap() {
-  // 气泡是长按那一刻才冒出来的：万一系统在抬手时又补一次 tap，别让它一闪就没
-  if (Date.now() - menuOpenedAt < 260) return
+  /* 关键：气泡是长按那一下冒出来的，抬手的同一次触摸还会补一个 tap 落在蒙层上。
+   * 只按「时间」判（原来 260ms）挡不住慢慢抬手的人：按住 0.5 秒再松手就会当场关掉，
+   * 表现就是「震了一下，什么都没看见」。改成按「新的触摸」判——蒙层必须再来一次
+   * touchstart（也就是用户真的重新点了一下屏幕），这一下才算关闭。 */
+  if (!maskArmed) return
+  maskArmed = false
   closeCardMenu()
+}
+
+function onMenuMaskTouchStart() {
+  maskArmed = true
 }
 
 function menuSave() {
@@ -1218,7 +1228,7 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
     长按气泡（2026-12-10）：白色小卡片贴着按住的位置冒出来，箭头指着卡片。
     点气泡外面任意地方、或者按返回键都关掉；只做两件事，不塞第三项。
   -->
-  <view v-if="cardMenu.visible" class="el-menu-mask" @tap="onMenuMaskTap" @touchmove.stop="noop">
+  <view v-if="cardMenu.visible" class="el-menu-mask" @touchstart="onMenuMaskTouchStart" @tap="onMenuMaskTap" @touchmove.stop="noop">
     <view
       class="el-menu"
       :class="{ 'el-menu--below': !cardMenu.above }"
