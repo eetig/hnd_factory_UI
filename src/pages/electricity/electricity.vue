@@ -438,18 +438,80 @@ async function buildCardImage(kind) {
   return path
 }
 
-/** 长按卡片弹菜单；长按、右上角图标共用这一套 */
+/* 长按菜单（2026-12-10）：贴着手指出来的小气泡
+ * 为什么不用 uni.showActionSheet：它是原生底部菜单，从屏幕底上升起，跟「按住这张卡」
+ * 的位置没关系，按住卡却看屏幕底下，视线要跳一次；使用方要的就是手指旁边那一小块。
+ * 为什么白底：本页是浅色纸感，深色气泡像从别的 App 借来的，还会和卡里的大数字抢。 */
+
+const MENU_WIDTH = 152
+const MENU_HEIGHT = 98
+
+const cardMenu = ref({ visible: false, kind: 'actual', left: 0, top: 0, above: true, arrowX: MENU_WIDTH / 2 })
+let pressPoint = { x: 0, y: 0 }
+let menuOpenedAt = 0
+
+/** 长按事件只告诉你「按住了」，没有坐标；先记下按下的那一点，气泡才知道该从哪儿冒 */
+function rememberPress(event) {
+  const touch = event?.touches?.[0] || event?.changedTouches?.[0]
+  if (!touch) return
+  const x = Number(touch.clientX ?? touch.pageX ?? 0)
+  const y = Number(touch.clientY ?? touch.pageY ?? 0)
+  if (x || y) pressPoint = { x, y }
+}
+
 function openCardSheet(kind) {
   const ready = kind === 'estimate' ? Boolean(bill.value) : Boolean(actual.value)
   if (!ready) return
-  uni.showActionSheet({
-    itemList: ['保存图片到相册', '分享给好友'],
-    success: ({ tapIndex }) => {
-      if (tapIndex === 0) saveCardImage(kind)
-      else shareCardImage(kind)
-    },
-  })
+  const info = uni.getSystemInfoSync() || {}
+  const vw = Number(info.windowWidth) || 375
+  const vh = Number(info.windowHeight) || 640
+  const px = pressPoint.x > 0 && pressPoint.x < vw ? pressPoint.x : vw / 2
+  const py = pressPoint.y > 0 && pressPoint.y < vh ? pressPoint.y : vh * 0.45
+  // 上面放不下就翻到下面；左右贴边就把气泡整体往里推，箭头仍指着按住的那一点
+  const above = py - MENU_HEIGHT - 24 > 56
+  const left = Math.min(Math.max(px - MENU_WIDTH / 2, 12), Math.max(12, vw - MENU_WIDTH - 12))
+  cardMenu.value = {
+    visible: true,
+    kind,
+    left,
+    top: above ? py - MENU_HEIGHT - 14 : py + 16,
+    above,
+    arrowX: Math.min(Math.max(px - left, 18), MENU_WIDTH - 18),
+  }
+  menuOpenedAt = Date.now()
+  // #ifdef APP-PLUS
+  try {
+    uni.vibrateShort({ type: 'light' })
+  } catch {
+    /* 老机器没这段震动，不影响菜单出来 */
+  }
+  // #endif
 }
+
+function closeCardMenu() {
+  if (!cardMenu.value.visible) return
+  cardMenu.value = { ...cardMenu.value, visible: false }
+}
+
+function onMenuMaskTap() {
+  // 气泡是长按那一刻才冒出来的：万一系统在抬手时又补一次 tap，别让它一闪就没
+  if (Date.now() - menuOpenedAt < 260) return
+  closeCardMenu()
+}
+
+function menuSave() {
+  const kind = cardMenu.value.kind
+  closeCardMenu()
+  saveCardImage(kind)
+}
+
+function menuShare() {
+  const kind = cardMenu.value.kind
+  closeCardMenu()
+  shareCardImage(kind)
+}
+
+function noop() {}
 
 async function saveCardImage(kind = 'actual') {
   if (cardBusy.value) return
@@ -718,6 +780,8 @@ function registerPopup(id, open, close) {
 }
 
 watch(fixTarget, (target) => registerPopup('elec-fix', !!target, () => { fixTarget.value = null }))
+// 长按气泡也是弹窗：返回键先关它，别直接退出电费页
+watch(() => cardMenu.value.visible, (open) => registerPopup('elec-menu', open, closeCardMenu))
 
 onBackPress(() => {
   // 统一走全局守卫（2026-11-18 全局化）：有弹窗先关弹窗，没弹窗就交回框架返回上一页
@@ -893,7 +957,7 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
 
       <!-- ============ 预提单 ============ -->
       <view v-else-if="view === 'bill' && bill" class="el-body">
-        <view class="el-hero el-hero--bill" @longpress="openCardSheet('estimate')">
+        <view class="el-hero el-hero--bill" @touchstart="rememberPress" @longpress="openCardSheet('estimate')">
           <text class="el-hero-label">
             {{ showMoney ? '建议预提（走 OA 的数）' : '预估总电量' }}
           </text>
@@ -996,7 +1060,7 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
           所以这里只让人填两个数（总额、电量选填），分账结果当场给出来，
           不用先保存再回去看自己算得对不对。
         -->
-        <view v-if="showMoney" class="el-card" @longpress="openCardSheet('actual')">
+        <view v-if="showMoney" class="el-card" @touchstart="rememberPress" @longpress="openCardSheet('actual')">
           <view class="el-card-head">
             <view class="el-card-title">国网实际电费</view>
           </view>
@@ -1103,6 +1167,28 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
           {{ fixSaving ? '保存中…' : '保存' }}
         </view>
       </view>
+    </view>
+  </view>
+
+  <!--
+    长按气泡（2026-12-10）：白色小卡片贴着按住的位置冒出来，箭头指着卡片。
+    点气泡外面任意地方、或者按返回键都关掉；只做两件事，不塞第三项。
+  -->
+  <view v-if="cardMenu.visible" class="el-menu-mask" @tap="onMenuMaskTap" @touchmove.stop.prevent="noop">
+    <view
+      class="el-menu"
+      :class="{ 'el-menu--below': !cardMenu.above }"
+      :style="{
+        left: cardMenu.left + 'px',
+        top: cardMenu.top + 'px',
+        transformOrigin: cardMenu.arrowX + 'px ' + (cardMenu.above ? '100%' : '0'),
+      }"
+      @tap.stop
+    >
+      <view class="el-menu-arrow" :style="{ left: cardMenu.arrowX + 'px' }"></view>
+      <view class="el-menu-item" @tap="menuSave">保存图片</view>
+      <view class="el-menu-line"></view>
+      <view class="el-menu-item" @tap="menuShare">分享给好友</view>
     </view>
   </view>
 
@@ -2035,7 +2121,7 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
   color: var(--ui-text-2);
 }
 
-/* 标题行：右边一枚存图图标，长按整卡也能到同一个菜单 */
+/* 标题行：标题占满，右边不再挂图标（2026-12-10 使用方否掉图标，只留长按） */
 .el-card-head {
   display: flex;
   align-items: flex-start;
@@ -2056,6 +2142,77 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
   top: 0;
   left: -10000px;
   pointer-events: none;
+}
+
+/* 长按气泡（2026-12-10）：白底 + 细边 + 浅影，料和页面里的卡片一样；
+   箭头指着按住的那一点，贴边时气泡整体往里推，箭头跟着手指走，不会跑出屏幕。
+   只做两件高频事，不塞第三项 —— 菜单越短，越不容易被误点。 */
+.el-menu-mask {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 900;
+  background: transparent;
+}
+
+.el-menu {
+  position: fixed;
+  width: 152px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--ui-surface);
+  border: 1px solid rgba(20, 22, 28, 0.1);
+  box-shadow: 0 14px 34px rgba(20, 22, 28, 0.18), 0 1px 3px rgba(20, 22, 28, 0.1);
+  animation: el-menu-in 0.16s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+.el-menu-arrow {
+  position: absolute;
+  bottom: -5px;
+  width: 10px;
+  height: 10px;
+  margin-left: -5px;
+  background: var(--ui-surface);
+  border-right: 1px solid rgba(20, 22, 28, 0.1);
+  border-bottom: 1px solid rgba(20, 22, 28, 0.1);
+  transform: rotate(45deg);
+}
+
+.el-menu--below .el-menu-arrow {
+  top: -5px;
+  bottom: auto;
+  border-right: 0;
+  border-bottom: 0;
+  border-left: 1px solid rgba(20, 22, 28, 0.1);
+  border-top: 1px solid rgba(20, 22, 28, 0.1);
+}
+
+.el-menu-item {
+  height: 44px;
+  line-height: 44px;
+  border-radius: 8px;
+  text-align: center;
+  font-size: 15px;
+  color: var(--ui-text);
+}
+
+.el-menu-line {
+  height: 1px;
+  margin: 0 10px;
+  background: var(--ui-border);
+}
+
+@keyframes el-menu-in {
+  from {
+    opacity: 0;
+    transform: scale(0.9);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
 /* 两个按钮都按 44px 高：一只手在车间也点得中 */
