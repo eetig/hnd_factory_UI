@@ -894,9 +894,6 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
       <!-- ============ 预提单 ============ -->
       <view v-else-if="view === 'bill' && bill" class="el-body">
         <view class="el-hero el-hero--bill" @longpress="openCardSheet('estimate')">
-          <view v-if="showMoney" class="el-hero-share" hover-class="el-tap" @tap.stop="saveCardImage('estimate')">
-            <wd-icon name="picture" size="15px" />
-          </view>
           <text class="el-hero-label">
             {{ showMoney ? '建议预提（走 OA 的数）' : '预估总电量' }}
           </text>
@@ -1002,14 +999,6 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
         <view v-if="showMoney" class="el-card" @longpress="openCardSheet('actual')">
           <view class="el-card-head">
             <view class="el-card-title">国网实际电费</view>
-            <view
-              v-if="actual"
-              class="el-actual-share"
-              hover-class="el-tap"
-              @tap.stop="saveCardImage('actual')"
-            >
-              <wd-icon name="picture" size="15px" />
-            </view>
           </view>
 
           <template v-if="actual">
@@ -1406,26 +1395,6 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
 
 .el-hero--bill {
   border-color: var(--ui-accent);
-  /* 右上角那颗存图图标要贴在这块卡上 */
-  position: relative;
-}
-
-.el-hero-share {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  border-radius: 9px;
-  background: var(--ui-raise-2);
-  color: var(--ui-text-2);
-}
-
-.el-hero-share:active {
-  opacity: 0.6;
 }
 
 .el-hero-hint {
@@ -2072,18 +2041,6 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
-}
-
-.el-actual-share {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  margin: -6px -8px 0 0;
-  border-radius: 9px;
-  background: var(--ui-raise-2);
-  color: var(--ui-text-2);
 }
 
 .el-actual-hint {
