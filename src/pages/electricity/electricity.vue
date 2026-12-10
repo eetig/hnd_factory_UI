@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, getCurrentInstance, onMounted, ref, watch } from 'vue'
 import { handleGlobalBack, pushPopup, removePopup } from '../../utils/popupStack'
 import { onBackPress, onPullDownRefresh } from '@dcloudio/uni-app'
 import request from '../../api/request'
@@ -11,6 +11,12 @@ import PageTitle from '../../components/PageTitle.vue'
 import { usePageFrame } from '../../composables/usePageFrame'
 import { useEdgeSwipe } from '../../composables/useEdgeSwipe'
 import AppPopup from '../../components/AppPopup.vue'
+import {
+  SHARE_CARD_CANVAS_ID,
+  SHARE_CARD_HEIGHT,
+  SHARE_CARD_WIDTH,
+  renderElectricityCard,
+} from '../../utils/electricityShareCard'
 
 /*
  * 电费（手机端，2026-11-04）
@@ -337,6 +343,145 @@ async function saveActual() {
   } finally {
     actualSaving.value = false
   }
+}
+
+/* ========================================================================
+ * 分享卡（2026-12-10）：长按这张卡存图，或者丢给系统分享面板
+ * 为什么走系统分享而不是直连微信：本仓没有配微信开放平台（sdkConfigs 为空），
+ * 直连要 AppID + 签名对齐 + 云打包带 SDK，一步不对就是点了没反应；
+ * 系统面板零配置，微信和企业微信都能从里面选。
+ * ====================================================================== */
+
+const instance = getCurrentInstance()?.proxy
+const cardBusy = ref(false)
+
+function pad2(value) {
+  return String(value).padStart(2, '0')
+}
+
+/** 图上的每一行文案先在这里排好，画布只负责落笔（数字格式与屏幕同源） */
+function buildCardModel() {
+  const data = actual.value
+  if (!data) return null
+  // 没有四组明细的月份画出来是一张空表，宁可提示也不发出去
+  if (!(data.shares || []).length) return null
+  const meta = []
+  if (data.unitPrice) meta.push(`单价 ${data.unitPrice} 元/度`)
+  if (data.totalKwh) meta.push(`${fmt(data.totalKwh)} 度`)
+  const now = new Date()
+  const stamp = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())} ${pad2(now.getHours())}:${pad2(now.getMinutes())}`
+  return {
+    title: '国网实际电费',
+    amountText: fmt2(data.totalAmount),
+    monthText: `${data.month} 国网账单`,
+    metaText: meta.join(' · '),
+    rows: (data.shares || []).map((row) => ({
+      name: row.section,
+      pctText: `${Math.round(Number(row.ratio || 0) * 100)}%`,
+      moneyText: `${fmt2(row.actualAmount)} 元`,
+    })),
+    sumText: `${fmt2(data.shareTotal)} 元`,
+    footerText: `HND 生产助手 · 导出 ${stamp}`,
+  }
+}
+
+async function buildCardImage() {
+  const model = buildCardModel()
+  if (!model) throw new Error('这个月还没有实际电费，先录一次再存图')
+  const path = await renderElectricityCard({ instance, model })
+  if (!path) throw new Error('图片没生成出来，再点一次')
+  return path
+}
+
+/** 长按卡片弹菜单；两个月度入口（长按、右上角图标）共用这一套 */
+function openCardSheet() {
+  if (!actual.value) return
+  uni.showActionSheet({
+    itemList: ['保存图片到相册', '分享给好友'],
+    success: ({ tapIndex }) => {
+      if (tapIndex === 0) saveCardImage()
+      else shareCardImage()
+    },
+  })
+}
+
+async function saveCardImage() {
+  if (cardBusy.value) return
+  cardBusy.value = true
+  uni.showLoading({ title: '正在生成图片…', mask: true })
+  let path = ''
+  try {
+    path = await buildCardImage()
+  } catch (e) {
+    uni.hideLoading()
+    cardBusy.value = false
+    uni.showToast({ title: e?.message || '图片没生成出来，再点一次', icon: 'none' })
+    return
+  }
+  uni.hideLoading()
+  cardBusy.value = false
+  try {
+    await saveToAlbum(path)
+    uni.showToast({ title: '已存到相册，可以发给好友了', icon: 'none' })
+  } catch (e) {
+    // 用户要的是把图发出去，卡在权限上没意义：直接换分享，别让他去翻设置
+    if (isAlbumPermissionError(e)) {
+      uni.showToast({ title: '相册权限没开，改用系统分享', icon: 'none' })
+      sharePath(path)
+      return
+    }
+    uni.showToast({ title: '没存进相册，再点一次', icon: 'none' })
+  }
+}
+
+async function shareCardImage() {
+  if (cardBusy.value) return
+  cardBusy.value = true
+  uni.showLoading({ title: '正在生成图片…', mask: true })
+  try {
+    const path = await buildCardImage()
+    uni.hideLoading()
+    sharePath(path)
+  } catch (e) {
+    uni.hideLoading()
+    uni.showToast({ title: e?.message || '图片没生成出来，再点一次', icon: 'none' })
+  } finally {
+    cardBusy.value = false
+  }
+}
+
+function sharePath(path) {
+  // #ifdef APP-PLUS
+  uni.shareWithSystem({
+    type: 'image',
+    imageUrl: path,
+    summary: `${month.value} 国网实际电费`,
+    fail: () => fallbackToAlbum(path),
+  })
+  // #endif
+  // #ifndef APP-PLUS
+  fallbackToAlbum(path)
+  // #endif
+}
+
+function fallbackToAlbum(path) {
+  saveToAlbum(path)
+    .then(() => uni.showToast({ title: '已存到相册', icon: 'none' }))
+    .catch(() => uni.showToast({ title: '这里分享不了，先存到相册吧', icon: 'none' }))
+}
+
+function saveToAlbum(filePath) {
+  // #ifdef H5
+  return Promise.reject(new Error('H5 没有相册'))
+  // #endif
+  return new Promise((resolve, reject) => {
+    uni.saveImageToPhotosAlbum({ filePath, success: resolve, fail: reject })
+  })
+}
+
+function isAlbumPermissionError(error) {
+  const message = String(error?.errMsg || error?.message || '')
+  return /auth|deny|denied|permission/i.test(message)
 }
 
 /** 往月点一下就切到那个月，仍停在预提单页签 */
@@ -803,8 +948,18 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
           所以这里只让人填两个数（总额、电量选填），分账结果当场给出来，
           不用先保存再回去看自己算得对不对。
         -->
-        <view v-if="showMoney" class="el-card">
-          <view class="el-card-title">国网实际电费</view>
+        <view v-if="showMoney" class="el-card" @longpress="openCardSheet">
+          <view class="el-card-head">
+            <view class="el-card-title">国网实际电费</view>
+            <view
+              v-if="actual"
+              class="el-actual-share"
+              hover-class="el-tap"
+              @tap.stop="saveCardImage"
+            >
+              <wd-icon name="picture" size="15px" />
+            </view>
+          </view>
 
           <template v-if="actual">
             <view class="el-actual-total">
@@ -830,7 +985,7 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
             </view>
             <view v-for="row in actual.shares" :key="row.section" class="el-actual-row">
               <text class="el-actual-name">{{ row.section }}</text>
-              <text class="el-actual-pct">{{ Math.round(Number(row.ratio) * 1000) / 10 }}%</text>
+              <text class="el-actual-pct">{{ Math.round(Number(row.ratio) * 100) }}%</text>
               <text class="el-actual-money">{{ fmt2(row.actualAmount) }} 元</text>
             </view>
             <view class="el-actual-row el-actual-row--sum">
@@ -843,6 +998,7 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
               比例锁在 {{ actual.lockedAt }} 那版预提单上；以后改总额也按它分，不会因为改读数变形。
             </view>
             <view class="el-actual-btn el-actual-btn--ghost" hover-class="el-tap" @tap="openActual">改金额</view>
+            <view class="el-actual-hint">长按这张卡，可以存成图片发给车间或财务</view>
           </template>
 
           <template v-else>
@@ -958,6 +1114,18 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
       </view>
     </view>
   </AppPopup>
+
+    <!--
+      分享卡画布：屏幕外，只给 canvasToTempFilePath 读像素。
+      尺寸固定成卡片尺寸（750 × 660）：uni 的 canvas 像素尺寸在挂载那一刻就定了，
+      之后按内容改 style 只会改 CSS 盒子，导出的还是原来那块。
+    -->
+    <canvas
+      :canvas-id="SHARE_CARD_CANVAS_ID"
+      :id="SHARE_CARD_CANVAS_ID"
+      class="el-share-canvas"
+      :style="`width:${SHARE_CARD_WIDTH}px;height:${SHARE_CARD_HEIGHT}px;`"
+    ></canvas>
   </view>
 </template>
 
@@ -1819,6 +1987,41 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
   font-size: 12px;
   line-height: 1.65;
   color: var(--ui-text-2);
+}
+
+/* 标题行：右边一枚存图图标，长按整卡也能到同一个菜单 */
+.el-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.el-actual-share {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  margin: -6px -8px 0 0;
+  border-radius: 9px;
+  background: var(--ui-raise-2);
+  color: var(--ui-text-2);
+}
+
+.el-actual-hint {
+  margin-top: 10px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--ui-text-3);
+}
+
+/* 导出用画布：不参与布局，也别挡住点击 */
+.el-share-canvas {
+  position: fixed;
+  top: 0;
+  left: -10000px;
+  pointer-events: none;
 }
 
 /* 两个按钮都按 44px 高：一只手在车间也点得中 */
