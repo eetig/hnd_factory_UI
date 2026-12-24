@@ -345,6 +345,64 @@ async function saveActual() {
   }
 }
 
+/* ================= 手填电价（2026-12-24，变更-303） ================= */
+/*
+ * 使用方原话：「由于电价不是固定的，我希望根据实际情况，我能自己填这个」。
+ * 点「命中电价」那一行就能改；按自然月存服务器，没填的月份继续按档位自动算。
+ * 留空保存 = 恢复自动档位价；改完立刻重拉预提单，金额跟着重算。
+ */
+const priceOpen = ref(false)
+const priceInput = ref('')
+const priceSaving = ref(false)
+
+function openPrice() {
+  if (!showMoney.value) return
+  priceInput.value = bill.value?.price ? String(bill.value.price) : ''
+  priceOpen.value = true
+}
+
+/** 保存前先给个结果预览：填这个价，理论电费和万位取整各是多少 */
+const pricePreview = computed(() => {
+  const raw = String(priceInput.value || '').trim()
+  if (!raw) return '留空保存 = 恢复自动档位价'
+  const price = Number(raw)
+  const advanceKwh = Number(bill.value?.advanceKwh || 0)
+  if (!Number.isFinite(price) || price <= 0 || !advanceKwh) return ''
+  const amount = Math.round(advanceKwh * price * 100) / 100
+  const total = Math.ceil(amount / 10000) * 10000
+  return `理论电费 ${fmt2(amount)} 元 → 建议预提 ${fmt(total)} 元`
+})
+
+async function savePrice() {
+  if (priceSaving.value) return
+  const raw = String(priceInput.value || '').trim()
+  let price = null
+  if (raw) {
+    price = Number(raw)
+    if (!Number.isFinite(price) || price <= 0) {
+      uni.showToast({ title: '填一个大于 0 的单价', icon: 'none' })
+      return
+    }
+    if (price > 10) {
+      uni.showToast({ title: '单价太大了，核对一下是不是多打了几位', icon: 'none' })
+      return
+    }
+  }
+  priceSaving.value = true
+  try {
+    const res = await request.post('/api/electricity/price', { month: month.value, price })
+    const body = res.data || {}
+    if (body.success === false) throw new Error(body.msg || '保存失败')
+    priceOpen.value = false
+    await load()
+    uni.showToast({ title: price === null ? '已恢复自动档位价' : '已按新单价重算', icon: 'none' })
+  } catch (e) {
+    uni.showToast({ title: e?.response?.data?.msg || e?.message || '保存失败，稍后再试', icon: 'none' })
+  } finally {
+    priceSaving.value = false
+  }
+}
+
 /* ========================================================================
  * 分享卡（2026-12-10）：长按卡片存图，或者丢给系统分享面板
  * 为什么走系统分享而不是直连微信：本仓没有配微信开放平台（sdkConfigs 为空），
@@ -1051,9 +1109,17 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
             <text class="el-trace-name">× 1.05</text>
             <text class="el-trace-value">{{ fmt(bill.advanceKwh) }} 度</text>
           </view>
-          <view class="el-trace-row">
-            <text class="el-trace-name">命中电价</text>
-            <text class="el-trace-value">{{ bill.price }} 元/度</text>
+          <view
+            class="el-trace-row"
+            :class="{ 'el-trace-row--tap': showMoney }"
+            @click="openPrice"
+          >
+            <text class="el-trace-name">
+              命中电价<text v-if="bill.priceManual" class="el-trace-tag">手动</text>
+            </text>
+            <text class="el-trace-value">
+              {{ bill.price }} 元/度<text v-if="showMoney" class="el-trace-edit">改 ›</text>
+            </text>
           </view>
           <view v-if="showMoney" class="el-trace-row">
             <text class="el-trace-name">理论电费</text>
@@ -1245,6 +1311,51 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
       <view class="el-menu-item" @tap="menuShare">分享给好友</view>
     </view>
   </view>
+
+  <!--
+    手填电价（2026-12-24，变更-303）
+    点「命中电价」那一行进来；留空保存 = 恢复自动档位价。
+  -->
+  <AppPopup
+    v-model="priceOpen"
+    position="bottom"
+    round
+    custom-style="background-color: var(--ui-surface);"
+    @close="priceOpen = false"
+  >
+    <view class="el-actual-sheet">
+      <view class="el-fix-head">
+        <text class="el-fix-title">改电价</text>
+        <text class="el-fix-close" @click="priceOpen = false">关闭</text>
+      </view>
+      <view class="el-actual-sheet-month">{{ month }} 预提单</view>
+
+      <text class="el-actual-label">每度电单价（元/度）</text>
+      <input
+        v-model="priceInput"
+        class="el-fix-input"
+        type="digit"
+        placeholder="例如 0.9252"
+        :focus="true"
+      />
+      <view class="el-price-hint">
+        填这个月的实际电价，预提金额和四组分摊会立刻按它重算。留空保存 = 恢复自动档位价。
+      </view>
+
+      <view v-if="pricePreview" class="el-actual-preview">{{ pricePreview }}</view>
+
+      <view class="el-fix-actions">
+        <view class="el-fix-btn el-fix-btn--ghost" @click="priceOpen = false">取消</view>
+        <view
+          class="el-fix-btn el-fix-btn--primary"
+          :class="{ 'is-busy': priceSaving }"
+          @click="savePrice"
+        >
+          {{ priceSaving ? '保存中…' : '保存' }}
+        </view>
+      </view>
+    </view>
+  </AppPopup>
 
   <!--
     录实际电费（2026-12-04）
@@ -1776,6 +1887,26 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
   justify-content: space-between;
   padding: 5px 0;
   border-bottom: 1px dashed var(--ui-border);
+}
+
+/* 能点的那一行（命中电价）：整行可点，右边给个「改 ›」 */
+.el-trace-row--tap {
+  cursor: pointer;
+}
+
+.el-trace-tag {
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--ui-accent-soft, var(--ui-raise-2));
+  color: var(--ui-accent);
+  font-size: 11px;
+}
+
+.el-trace-edit {
+  margin-left: 6px;
+  color: var(--ui-accent);
+  font-size: 12px;
 }
 
 /* 一行注脚：把「这个数是怎么外推出来的」写在算式下面，少一次心算 */
@@ -2344,6 +2475,13 @@ const { onTouchStart: onEdgeStart, onTouchEnd: onEdgeEnd } = useEdgeSwipe(() => 
   margin-top: 14px;
   font-size: 12px;
   color: var(--ui-text-2);
+}
+
+.el-price-hint {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--ui-text-3);
 }
 
 .el-actual-preview {
